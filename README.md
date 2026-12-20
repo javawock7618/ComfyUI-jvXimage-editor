@@ -366,6 +366,16 @@ To add a new model family:
 
 ---
 
+## Changelog
+
+### v0.1.2
+- **Resilient Multi-Provider Online Translation (`core/utils.py`)**: Added 3-tier automatic fallback (`Google Translate` -> `MyMemory API` -> `Google Mobile Web` -> local glossary fallback) with 429/403/503 cooldown circuit breaker, request throttling, short-term fail cache, and log rate-limiting to eliminate `HTTP 429: Too Many Requests` failures.
+
+### v0.1.1
+- **Global Edit + BBox Harmonize & Seam Fixes (`nodes.py`, `core/harmonize.py`, `core/layout.py`)**: Passed Stage 1 Global Edit base output to Final Harmonize, sampled outer background tones from `after_rgb`, disabled box outlines in Auto isolated crops, skipped grounding/contact AO for airborne/floating subjects, and added dynamic pose override for ReferenceLatent models.
+
+---
+
 ## License
 
 MIT License — see [LICENSE](./LICENSE).

@@ -1,7 +1,10 @@
+import html as html_lib
 import inspect
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -57,6 +60,10 @@ COLOR_NAME_MAP = {
 }
 
 _TRANSLATE_CACHE = {}
+_TRANSLATE_FAIL_CACHE = {}  # {src: (timestamp, fallback_text)}
+_TRANSLATE_PROVIDER_COOLDOWN = {}  # {provider_name: resume_monotonic_ts}
+_TRANSLATE_LAST_REQ_TS = {}  # {provider_name: last_monotonic_ts}
+_TRANSLATE_LAST_WARN_TS = 0.0
 
 _OFFLINE_JA_GLOSSARY = [
     ("アコースティックギター", "acoustic guitar"),
@@ -317,35 +324,136 @@ def translate_to_english(text: str) -> str:
         _TRANSLATE_CACHE[src] = res
         return res
 
-    translated = ""
-    try:
+    now_m = time.monotonic()
+    fail_entry = _TRANSLATE_FAIL_CACHE.get(src)
+    if fail_entry is not None and (now_m - fail_entry[0]) < 60.0:
+        return fail_entry[1]
+
+    def _is_ja_text(s_chk: str) -> bool:
+        return bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", s_chk))
+
+    def _throttle(prov: str, min_gap: float = 0.25):
+        last_t = _TRANSLATE_LAST_REQ_TS.get(prov, 0.0)
+        gap = time.monotonic() - last_t
+        if gap < min_gap:
+            time.sleep(min_gap - gap)
+        _TRANSLATE_LAST_REQ_TS[prov] = time.monotonic()
+
+    def _set_cooldown(prov: str, secs: float):
+        _TRANSLATE_PROVIDER_COOLDOWN[prov] = time.monotonic() + secs
+
+    def _in_cooldown(prov: str) -> bool:
+        return time.monotonic() < _TRANSLATE_PROVIDER_COOLDOWN.get(prov, 0.0)
+
+    def _try_google_gtx(q_text: str) -> str:
+        _throttle("google_gtx", 0.25)
         qs = urllib.parse.urlencode({
             "client": "gtx",
             "sl": "auto",
             "tl": "en",
             "dt": "t",
-            "q": masked,
+            "q": q_text,
         })
         url = f"https://translate.googleapis.com/translate_a/single?{qs}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
             parts = [str(seg[0]) for seg in data[0] if isinstance(seg, list) and len(seg) > 0 and seg[0]]
-            translated = "".join(parts).strip()
-    except Exception as e:
-        fb = _restore_all(_offline_ja_fallback(masked))
-        print(f"[ComfyUI-jvXimage-editor] Online translation unavailable ({e}); used local fallback.")
-        return fb
+            return "".join(parts).strip()
+        return ""
+
+    def _try_google_mobile(q_text: str) -> str:
+        _throttle("google_m", 0.25)
+        qs = urllib.parse.urlencode({
+            "sl": "ja" if _is_ja_text(q_text) else "auto",
+            "tl": "en",
+            "q": q_text,
+        })
+        url = f"https://translate.google.com/m?{qs}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+        m_res = re.search(r'class="result-container"[^>]*>(.*?)</div>', body, flags=re.DOTALL)
+        if m_res:
+            return html_lib.unescape(re.sub(r"<[^>]+>", "", m_res.group(1))).strip()
+        return ""
+
+    def _try_mymemory(q_text: str) -> str:
+        # MyMemory single-query limit is ~500 bytes; skip overly long strings cleanly
+        if len(q_text.encode("utf-8")) > 480:
+            return ""
+        _throttle("mymemory", 0.25)
+        lp = "ja|en" if _is_ja_text(q_text) else "autodetect|en"
+        qs = urllib.parse.urlencode({"q": q_text, "langpair": lp})
+        url = f"https://api.mymemory.translated.net/get?{qs}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        status = int(data.get("responseStatus") or 0)
+        if status == 429:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        if status != 200:
+            return ""
+        txt_out = str((data.get("responseData") or {}).get("translatedText") or "").strip()
+        if not txt_out or "MYMEMORY WARNING" in txt_out.upper() or "QUERY LENGTH LIMIT" in txt_out.upper():
+            return ""
+        return html_lib.unescape(txt_out)
+
+    translated = ""
+    last_err = None
+    providers = [
+        ("google_gtx", _try_google_gtx, 180.0),
+        ("mymemory", _try_mymemory, 300.0),
+        ("google_m", _try_google_mobile, 180.0),
+    ]
+    for prov_name, prov_fn, cd_secs in providers:
+        if _in_cooldown(prov_name):
+            continue
+        try:
+            cand = prov_fn(masked)
+            if cand:
+                translated = cand
+                break
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 403, 503):
+                _set_cooldown(prov_name, cd_secs)
+        except Exception as e:
+            last_err = e
+            _set_cooldown(prov_name, 30.0)
 
     if not translated:
-        return src
+        fb = _restore_all(_offline_ja_fallback(masked))
+        global _TRANSLATE_LAST_WARN_TS
+        now_w = time.monotonic()
+        if (now_w - _TRANSLATE_LAST_WARN_TS) >= 30.0:
+            _TRANSLATE_LAST_WARN_TS = now_w
+            err_msg = f" ({last_err})" if last_err is not None else ""
+            print(f"[ComfyUI-jvXimage-editor] Online translation unavailable{err_msg}; used local fallback.")
+        if len(_TRANSLATE_FAIL_CACHE) >= 128:
+            _TRANSLATE_FAIL_CACHE.clear()
+        _TRANSLATE_FAIL_CACHE[src] = (now_w, fb)
+        return fb
 
     translated = _restore_all(translated)
 
     if len(_TRANSLATE_CACHE) >= 256:
         _TRANSLATE_CACHE.clear()
     _TRANSLATE_CACHE[src] = translated
+    _TRANSLATE_FAIL_CACHE.pop(src, None)
     return translated
 
 

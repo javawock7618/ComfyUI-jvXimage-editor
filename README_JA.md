@@ -352,6 +352,16 @@ ComfyUI-jvXimage-editor/
 
 ---
 
+## 更新履歴
+
+### v0.1.2
+- **オンライン翻訳の 3 段フォールバック＆429 耐性強化 (`core/utils.py`)**: `Google Translate` → `MyMemory API` → `Google Mobile Web` → ローカル辞書の自動切替を追加。429/403/503 時のクールダウン制御、リクエスト間隔スロットリング、失敗キャッシュ、警告ログ抑制により `HTTP 429: Too Many Requests` エラーを解消。
+
+### v0.1.1
+- **Global Edit＋BBox 併用時の Harmonize・境界・浮遊・ポーズ制御改善 (`nodes.py`, `core/harmonize.py`, `core/layout.py`)**: Stage 1 Global Edit 後の画像を Harmonize 参照元へ統一し、`after_rgb` 基準の周辺サンプリングへ変更。Auto 独立クロップ時の枠線描画抑止、浮遊被写体への接地影／AO 自動スキップ、ReferenceLatent 系モデルでの動的ポーズ上書きを実装。
+
+---
+
 ## ライセンス
 
 MIT License — 詳細は [LICENSE](./LICENSE) を参照してください。
