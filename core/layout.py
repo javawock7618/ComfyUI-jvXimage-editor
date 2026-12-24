@@ -45,19 +45,6 @@ _FRONT_VIEW_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-_AIRBORNE_RE = re.compile(
-    r"(?:浮いて|浮かんで|浮かぶ|浮遊|空中|宙に|空を飛|飛んで|飛行|ホバリング|"
-    r"\bfloating\b|\bflying\b|\bhovering\b|\blevitating\b|\bairborne\b|"
-    r"\bin\s+(?:the\s+)?(?:mid[\s-]*)?air\b|\bin\s+the\s+sky\b|\bsuspended\s+in\b)",
-    flags=re.IGNORECASE,
-)
-
-
-def is_airborne_prompt(raw_text: str, en_text: str = "") -> bool:
-    combined = f"{raw_text or ''} {en_text or ''}".strip()
-    return bool(combined and _AIRBORNE_RE.search(combined))
-
-
 _TRYON_PROMPT_RE = re.compile(
     r"(?:着せる|着せて|着せ替え|着替える|着替えて|着る|着て|着用|試着|衣装|服装|洋服|服を|水着|ビキニ|ドレス|ワンピース|"
     r"シャツ|Tシャツ|ジャケット|コート|セーター|ニット|パーカー|制服|セーラー服|ブレザー|スカート|ズボン|パンツ|ジーンズ|"
@@ -90,19 +77,160 @@ def build_direct_tryon_prompt(
     ref_tag: str,
     extra_prompt: str = "",
     global_edit_prompt: str = "",
+    orientation_hint: str = "",
 ) -> str:
     """Concise, zero-branch, neck-to-toe Virtual Try-On prompt matching the
-    native editing distribution of Qwen-Image-2.1, MiniMax-H3-Image, and FLUX 3 Image Klein."""
+    native editing distribution of Qwen-Image-2.1, MiniMax-H3-Image, FLUX 3 Image Klein, and Ideogram 4.6."""
     extra = str(extra_prompt or "").strip().rstrip(". ")
     extra_clause = f" ({extra})" if extra else ""
+    orient = str(orientation_hint or "").strip()
+    orient_clause = (
+        f" Strictly maintain the exact {orient} orientation of the person in {primary_tag} "
+        f"(render the garments accurately from this {orient} perspective without turning the person around)."
+        if orient
+        else ""
+    )
     bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
     bg_clause = f" Also transform the scene: {bg_extra}." if bg_extra else ""
     return (
         f"Dress the person in {primary_tag} from neck to toe in the exact complete outfit shown in {ref_tag}{extra_clause}. "
-        f"Completely replace all of their current clothing, legwear, socks, and shoes with the matching garments, legwear, and footwear shown in {ref_tag}, "
-        f"matching the exact design, cut, length, and coverage of {ref_tag} fitted naturally to their body and pose. "
+        f"Completely replace all of their current clothing, swimwear, legwear, socks, and shoes with the matching garments, legwear, and footwear shown in {ref_tag}, "
+        f"matching the exact design, cut, length, and coverage of {ref_tag} fitted naturally to their body and pose.{orient_clause} "
         f"Keep the exact same person, face, hairstyle, expression, pose, body proportions, lighting, and background from {primary_tag}.{bg_clause}"
     )
+
+
+def build_turnaround_tryon_prompt(
+    primary_tag: str,
+    ref_tag: str,
+    panel_count: int = 3,
+    has_closeup: bool = False,
+    extra_prompt: str = "",
+    global_edit_prompt: str = "",
+) -> str:
+    """Dedicated Virtual Try-On prompt for multi-panel character turnaround sheets
+    (e.g. [Front | Side | Back] or [Close-up Portrait | Front | Side | Back]).
+    Ensures 100% consistent outfit transfer across ALL views while preserving panel layout and back/side orientations."""
+    extra = str(extra_prompt or "").strip().rstrip(". ")
+    extra_clause = f" ({extra})" if extra else ""
+    n_p = max(2, int(panel_count or 3))
+    closeup_clause = (
+        " In the close-up portrait panel, dress the shoulders, collar, and neckline in the exact matching upper garment from "
+        f"{ref_tag}, completely removing all original straps or swimwear."
+        if has_closeup
+        else ""
+    )
+    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
+    bg_clause = f" Also transform the background/lighting: {bg_extra}." if bg_extra else ""
+    return (
+        f"Virtual try-on edit of the {n_p}-panel character turnaround sheet in {primary_tag}: "
+        f"dress EVERY view and panel of the person in {primary_tag} consistently from neck to toe in the exact same complete outfit shown in {ref_tag}{extra_clause}. "
+        f"Keep the exact multi-panel turnaround sheet layout, panel count ({n_p} panels), left-to-right order, framing, poses, and body orientations from {primary_tag}: "
+        f"render the front view wearing the front of the outfit, the side profile view wearing the accurate side silhouette of the exact same garments and shoes, "
+        f"and the rear/back view wearing the accurate back side of the exact same garments and shoes (NEVER turn the back-view or side-view figure to face forward).{closeup_clause} "
+        f"Completely replace 100% of the original clothing, swimwear, bikini, straps, legwear, and footwear in EVERY panel so no original garment remains visible. "
+        f"Maintain identical fabric, color, cut, collar, hem length, socks, and shoes across all panels, while preserving the exact same person, face, hairstyle, proportions, and clean studio background from {primary_tag}.{bg_clause}"
+    )
+
+
+def detect_turnaround_sheet_info(pil_img: Image.Image) -> dict:
+    """Detect whether a canvas image is a multi-panel character turnaround sheet on a clean studio backdrop
+    (e.g. [Front | Side | Back] or [Bust Close-up | Front | Side | Back]).
+    Returns {'is_turnaround': bool, 'panel_count': int, 'has_closeup': bool, 'panels': list}."""
+    empty = {"is_turnaround": False, "panel_count": 0, "has_closeup": False, "panels": []}
+    if pil_img is None:
+        return empty
+    if pil_img.mode == "RGBA":
+        white_bg = Image.new("RGBA", pil_img.size, (255, 255, 255, 255))
+        rgb = np.asarray(Image.alpha_composite(white_bg, pil_img).convert("RGB"), dtype=np.uint8)
+    else:
+        rgb = np.asarray(pil_img.convert("RGB"), dtype=np.uint8)
+
+    h, w = rgb.shape[:2]
+    ar_sheet = float(w) / float(max(1, h))
+    if h < 96 or w < 128 or ar_sheet < 1.15:
+        return empty
+
+    bw = max(3, min(16, min(h, w) // 32))
+    top_strip = rgb[:bw, :, :].reshape(-1, 3).astype(np.float32)
+    right_strip = rgb[:, -bw:, :].reshape(-1, 3).astype(np.float32)
+    bg_samples = np.concatenate([top_strip, right_strip], axis=0)
+    lum = bg_samples.mean(axis=1)
+    hi_mask = lum >= np.percentile(lum, 25)
+    bg_med = np.median(bg_samples[hi_mask], axis=0)
+
+    row_bg = np.median(rgb[:, -bw:, :].astype(np.float32), axis=1)
+    row_bg = cv2.GaussianBlur(row_bg.reshape(h, 1, 3), (1, 15), 0, borderType=cv2.BORDER_REPLICATE).reshape(h, 1, 3)
+
+    top_dev = np.linalg.norm(top_strip - bg_med[None, :], axis=1)
+    right_dev = np.linalg.norm(rgb[:, -bw:, :].astype(np.float32) - row_bg, axis=2).ravel()
+    clean_frac = float(np.mean(np.concatenate([top_dev, right_dev]) < 46.0))
+    if clean_frac < 0.50:
+        return empty
+
+    fg_dist = np.max(np.abs(rgb.astype(np.float32) - row_bg), axis=2)
+    fg_u8 = (fg_dist > 14.0).astype(np.uint8) * 255
+    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+    band_y0 = int(h * 0.25)
+    band_y1 = max(band_y0 + 16, int(h * 0.75))
+    col_fill = np.mean(fg_u8[band_y0:band_y1, :] > 0, axis=0).astype(np.float32)
+    col_smooth = cv2.GaussianBlur(col_fill.reshape(1, -1), (1, 3), 0).ravel()
+
+    occ_thr = max(0.045, min(0.14, float(np.percentile(col_smooth, 85)) * 0.18))
+    occupied = col_smooth > occ_thr
+    spans = []
+    in_span = False
+    s0 = 0
+    min_span_w = max(8, int(round(w * 0.035)))
+    for x in range(w):
+        if occupied[x] and not in_span:
+            in_span = True
+            s0 = x
+        elif (not occupied[x]) and in_span:
+            in_span = False
+            if (x - s0) >= min_span_w:
+                spans.append((s0, x))
+    if in_span and (w - s0) >= min_span_w:
+        spans.append((s0, w))
+
+    merged = []
+    merge_gap = max(2, int(round(w * 0.008)))
+    for x0, x1 in spans:
+        if merged and (x0 - merged[-1][1]) <= merge_gap:
+            merged[-1] = (merged[-1][0], x1)
+        else:
+            merged.append((x0, x1))
+
+    panels = []
+    for idx, (x0, x1) in enumerate(merged):
+        sub_fg = fg_u8[:, x0:x1] > 0
+        ys, xs = np.where(sub_fg)
+        if len(ys) < 60:
+            continue
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        px0, px1 = x0 + int(xs.min()), x0 + int(xs.max()) + 1
+        pw = max(1, px1 - px0)
+        ph = max(1, y1 - y0)
+        if ph < h * 0.36:
+            continue
+        panels.append({
+            "idx": idx,
+            "x0": px0, "x1": px1, "y0": y0, "y1": y1,
+            "pw": pw, "ph": ph,
+            "aspect": float(ph) / float(pw),
+        })
+
+    full_body = [p for p in panels if p["aspect"] >= 1.55]
+    if len(panels) >= 3 and len(full_body) >= 2:
+        has_closeup = any(p["aspect"] < 1.55 and p["x0"] < w * 0.30 for p in panels)
+        return {
+            "is_turnaround": True,
+            "panel_count": len(panels),
+            "has_closeup": bool(has_closeup),
+            "panels": panels,
+        }
+    return empty
 
 
 def is_rear_view_prompt(raw_text: str, translate_to_en: bool = False) -> bool:
@@ -294,124 +422,6 @@ def extract_turnaround_rear_panel_pil(ref_pil: Image.Image) -> Image.Image:
     return _finalize_panel(rgb[best_panel["y0"]:best_panel["y1"], best_panel["x0"]:best_panel["x1"]])
 
 
-def extract_turnaround_front_panel_pil(ref_pil: Image.Image) -> Image.Image:
-    """When ref_pil is a multi-panel character turnaround sheet (e.g. [Bust Portrait | Front | Side | Back])
-    and a front/action full-body pose is requested on ReferenceLatent backends (FLUX 3 Image Klein),
-    isolate the front full-body panel so the large half-body bust portrait never hijacks BBox placement."""
-    if ref_pil is None:
-        return ref_pil
-
-    if ref_pil.mode == "RGBA":
-        white_bg = Image.new("RGBA", ref_pil.size, (255, 255, 255, 255))
-        rgb = np.asarray(Image.alpha_composite(white_bg, ref_pil).convert("RGB"), dtype=np.uint8)
-    else:
-        rgb = np.asarray(ref_pil.convert("RGB"), dtype=np.uint8)
-
-    h, w = rgb.shape[:2]
-    ar_sheet = float(w) / float(max(1, h))
-    if h < 96 or w < 96 or ar_sheet < 1.22:
-        return ref_pil
-
-    bw = max(3, min(16, min(h, w) // 32))
-    top_strip = rgb[:bw, :, :].reshape(-1, 3).astype(np.float32)
-    right_strip = rgb[:, -bw:, :].reshape(-1, 3).astype(np.float32)
-    bg_samples = np.concatenate([top_strip, right_strip], axis=0)
-    lum = bg_samples.mean(axis=1)
-    bg_med = np.median(bg_samples[lum >= np.percentile(lum, 25)], axis=0)
-
-    row_bg = np.median(rgb[:, -bw:, :].astype(np.float32), axis=1)
-    row_bg = cv2.GaussianBlur(row_bg.reshape(h, 1, 3), (1, 15), 0, borderType=cv2.BORDER_REPLICATE).reshape(h, 1, 3)
-
-    top_dev = np.linalg.norm(top_strip - bg_med[None, :], axis=1)
-    right_dev = np.linalg.norm(rgb[:, -bw:, :].astype(np.float32) - row_bg, axis=2).ravel()
-    if float(np.mean(np.concatenate([top_dev, right_dev]) < 46.0)) < 0.48:
-        return ref_pil
-
-    fg_dist = np.max(np.abs(rgb.astype(np.float32) - row_bg), axis=2)
-    fg_u8 = (fg_dist > 14.0).astype(np.uint8) * 255
-    fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-
-    band_y0, band_y1 = int(h * 0.28), max(int(h * 0.28) + 16, int(h * 0.72))
-    col_fill = np.mean(fg_u8[band_y0:band_y1, :] > 0, axis=0).astype(np.float32)
-    col_smooth = cv2.GaussianBlur(col_fill.reshape(1, -1), (1, 3), 0).ravel()
-    occupied = col_smooth > max(0.045, min(0.14, float(np.percentile(col_smooth, 85)) * 0.18))
-
-    spans, in_span, s0 = [], False, 0
-    min_span_w = max(8, int(round(w * 0.035)))
-    for x in range(w):
-        if occupied[x] and not in_span:
-            in_span, s0 = True, x
-        elif (not occupied[x]) and in_span:
-            in_span = False
-            if (x - s0) >= min_span_w:
-                spans.append((s0, x))
-    if in_span and (w - s0) >= min_span_w:
-        spans.append((s0, w))
-
-    merged = []
-    merge_gap = max(2, int(round(w * 0.008)))
-    for x0, x1 in spans:
-        if merged and (x0 - merged[-1][1]) <= merge_gap:
-            merged[-1] = (merged[-1][0], x1)
-        else:
-            merged.append((x0, x1))
-
-    panels = []
-    for idx, (x0, x1) in enumerate(merged):
-        ys, xs = np.where(fg_u8[:, x0:x1] > 0)
-        if len(ys) < 40:
-            continue
-        y0, y1 = int(ys.min()), int(ys.max()) + 1
-        px0, px1 = x0 + int(xs.min()), x0 + int(xs.max()) + 1
-        pw, ph = max(1, px1 - px0), max(1, y1 - y0)
-        panels.append({"idx": idx, "x0": px0, "x1": px1, "y0": y0, "y1": y1, "pw": pw, "ph": ph, "aspect": float(ph) / float(pw)})
-
-    full_body = [p for p in panels if p["ph"] >= h * 0.36 and p["aspect"] >= 1.85]
-    if len(panels) < 3 or len(full_body) < 2:
-        return ref_pil
-
-    med_th = float(np.median([p["ph"] for p in full_body]))
-    med_tw = float(np.median([p["pw"] for p in full_body]))
-    candidates = [p for p in full_body if abs(p["ph"] - med_th) <= med_th * 0.30 and p["pw"] <= med_tw * 1.90]
-    if len(candidates) < 2:
-        candidates = full_body
-
-    best_panel = candidates[0]
-    best_score = -1e9
-    n_cand = len(candidates)
-    for rank_i, p in enumerate(candidates):
-        sub_rgb = rgb[p["y0"]:p["y1"], p["x0"]:p["x1"]].astype(np.float32)
-        sub_m = fg_u8[p["y0"]:p["y1"], p["x0"]:p["x1"]] > 0
-        ph, pw = p["ph"], p["pw"]
-        fy0, fy1 = max(2, int(ph * 0.05)), max(4, int(ph * 0.13))
-        fx0, fx1 = int(pw * 0.28), max(int(pw * 0.28) + 2, int(pw * 0.72))
-        head_px = sub_rgb[fy0:fy1, fx0:fx1][sub_m[fy0:fy1, fx0:fx1]]
-        skin_bonus = 0.0
-        if len(head_px) >= 4:
-            r_h, g_h, b_h = head_px[:, 0], head_px[:, 1], head_px[:, 2]
-            is_skin = (r_h > 135.0) & (r_h > g_h) & (g_h >= b_h - 5.0) & ((r_h - b_h) > 14.0)
-            skin_bonus = float(np.mean(is_skin)) * 85.0
-        left_prior = (1.0 - float(rank_i) / float(max(1, n_cand - 1))) * 22.0
-        score = skin_bonus + left_prior
-        if score > best_score:
-            best_score = score
-            best_panel = p
-
-    crop_arr = rgb[best_panel["y0"]:best_panel["y1"], best_panel["x0"]:best_panel["x1"]]
-    ch_p, cw_p = crop_arr.shape[:2]
-    pad_y = max(14, int(round(ch_p * 0.07)))
-    out_h = ch_p + pad_y * 2
-    pad_x = max(16, int(round(cw_p * 0.25)), (int(round(out_h * 0.62)) - cw_p) // 2)
-    out_w = cw_p + pad_x * 2
-    bg_u8 = tuple(int(round(float(v))) for v in np.clip(bg_med, 0, 255))
-    out_img = Image.new("RGB", (out_w, out_h), bg_u8)
-    out_img.paste(Image.fromarray(crop_arr, mode="RGB"), (pad_x, pad_y))
-    if max(out_w, out_h) < 768:
-        sc = 768.0 / float(max(out_w, out_h))
-        out_img = out_img.resize((max(64, int(round(out_w * sc))), max(64, int(round(out_h * sc)))), Image.Resampling.LANCZOS)
-    return out_img
-
-
 def prepare_isotropic_crop_pil(crop_rgb_u8: np.ndarray, work_w: int, work_h: int):
     """Resize crop_rgb_u8 to fit (work_w, work_h) with ZERO aspect-ratio distortion,
     padding any 32px-multiple remainder with clean edge replication.
@@ -428,7 +438,7 @@ def prepare_isotropic_crop_pil(crop_rgb_u8: np.ndarray, work_w: int, work_h: int
     pad_r = int(work_w) - scaled_w - pad_l
     pad_t = (int(work_h) - scaled_h) // 2
     pad_b = int(work_h) - scaled_h - pad_t
-    padded_np = cv2.copyMakeBorder(resized_np, pad_t, pad_b, pad_l, pad_r, borderType=cv2.BORDER_REFLECT_101)
+    padded_np = cv2.copyMakeBorder(resized_np, pad_t, pad_b, pad_l, pad_r, borderType=cv2.BORDER_REPLICATE)
     return Image.fromarray(padded_np, mode="RGB"), (pad_l, pad_t, scaled_w, scaled_h)
 
 
@@ -464,39 +474,12 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
             flags=re.IGNORECASE,
         )
     )
-    is_running = bool(
-        re.search(
-            r"(?:走る|走って|走り|駆け|全力疾走|ダッシュ|逃げ|逃走|"
-            r"\brunning\b|\brun\b|\bruns\b|\bsprinting\b|\bsprint\b|"
-            r"\bjogging\b|\bfleeing\b|\bflee\b|\bdashing\b|\brushing\b|"
-            r"\bchasing\b|\bescaping\b)",
-            combined,
-            flags=re.IGNORECASE,
-        )
-    )
-    is_dynamic = is_running or bool(
-        re.search(
-            r"(?:歩く|歩いて|ジャンプ|跳ぶ|跳んで|踊る|踊って|蹴る|殴る|手を振|ポーズ|振り返|"
-            r"叫ぶ|叫んで|慌て|必死|パニック|泣く|笑う|驚く|"
-            r"\bwalking\b|\bjumping\b|\bleaping\b|\bdancing\b|\bkicking\b|"
-            r"\bpunching\b|\bwaving\b|\bpointing\b|\breaching\b|\bclimbing\b|"
-            r"\bfighting\b|\bfalling\b|\btripping\b|\bscreaming\b|\bpanicking\b|"
-            r"\bfrantic\b|\bterrified\b|\baction\s+pose\b|\bdynamic\s+pose\b)",
-            combined,
-            flags=re.IGNORECASE,
-        )
-    )
     has_pose = bool(str(raw_text or "").strip())
 
-    # IMPORTANT:
-    # - Keep appearance_attrs subject-neutral (works for people, animals, toys, vehicles, objects).
-    # - When rear view is requested, NEVER include words like "face", "eyes", or "front-facing".
-    # - When a dynamic/sitting/lying pose is requested, OMIT "shape" so ReferenceLatent models
-    #   (like FLUX 3 Image Klein) do NOT lock onto the static upright silhouette of the reference!
+    # IMPORTANT: Keep appearance_attrs subject-neutral (works for people, animals, toys, vehicles, objects)
+    # and when rear view is requested, NEVER include words like "face", "eyes", or "front-facing" in positive text.
     if is_rear:
         appearance_attrs = "rear silhouette, back-of-subject design, markings/hair, rear outfit/details, and proportions"
-    elif is_dynamic or is_sitting or is_lying:
-        appearance_attrs = "identity, face/hair/outfit or surface design, colors, markings/details, and proportions"
     else:
         appearance_attrs = "identity, shape, design, surface textures, markings/details, and proportions"
 
@@ -507,10 +490,9 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
             "(not looking back over the shoulder), showing only the rear side and back."
         )
     elif is_front:
-        sym_w = "" if is_dynamic else "symmetrical "
         lock_parts.append(
-            f"STRICT HEAD-ON FRONT VIEWPOINT: rotated in 3D to face directly straight toward the camera "
-            f"({sym_w}front-facing view centered on the viewer, overriding any angled or side profile orientation in the reference)."
+            "STRICT HEAD-ON FRONT VIEWPOINT: rotated in 3D to face directly straight toward the camera "
+            "(symmetrical front-facing view centered on the viewer, overriding any angled or side profile orientation in the reference)."
         )
     if is_sitting:
         lock_parts.append(
@@ -520,17 +502,6 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
         lock_parts.append(
             "STRICT POSE LOCK: naturally positioned in the exact requested lying/kneeling/crouching posture."
         )
-    elif is_running:
-        lock_parts.append(
-            "DYNAMIC RUNNING POSE: completely override any static standing pose or neutral expression in the reference — "
-            "render an energetic mid-stride running posture leaning forward, one knee driven forward, back foot pushing off the ground, "
-            "elbows bent with arms pumping in opposite motion, hair and clothing fluttering with speed, and a vivid expression."
-        )
-    elif is_dynamic:
-        lock_parts.append(
-            "DYNAMIC ACTION POSE: completely override any static standing pose or neutral expression in the reference — "
-            "render natural asymmetric limb movement, active body posture, flowing hair/clothing, and expressive face matching the action."
-        )
 
     return {
         "has_pose": has_pose,
@@ -538,8 +509,6 @@ def _analyze_pose_and_view(raw_text: str, en_text: str) -> dict:
         "is_front": is_front,
         "is_sitting": is_sitting,
         "is_lying": is_lying,
-        "is_running": is_running,
-        "is_dynamic": is_dynamic,
         "appearance_attrs": appearance_attrs,
         "lock_clause": " ".join(lock_parts),
     }
@@ -944,6 +913,7 @@ def assemble_flux3_json_bbox_prompt(
     bbox_ref_tags: dict = None,
     translate_to_en: bool = False,
     is_t2i: bool = False,
+    turnaround_info: dict = None,
 ) -> str:
     """Build native FLUX 3 Image Klein layout prompt via ComfyUI's built-in `Flux3LayoutPrompt`
     (with exact official `<obj_N>` caption + 0-1000 `[ymin, xmin, ymax, xmax]` table fallback)."""
@@ -997,23 +967,37 @@ def assemble_flux3_json_bbox_prompt(
             "desc": f'Text "{txt}"',
         })
 
-    # Direct natural-language shortcut for single standalone Virtual Try-On on FLUX 3:
+    # Direct natural-language shortcut for standalone Virtual Try-On (single subject OR multi-panel turnaround) on FLUX 3:
     # Layout-JSON (<obj_1> + bbox table) is trained for object insertion and strongly copies image 1's
     # original sleeves/skirt/straps; direct natural-language editing cleanly removes the entire old outfit.
-    vis_bbs_all = [b for b in (bboxes or []) if b.get("visible", True)]
-    if (not is_t2i) and len(raw_elements) == 1 and raw_elements[0]["type"] == "obj" and len(vis_bbs_all) == 1:
-        bb0 = vis_bbs_all[0]
-        bb0_idx = next((i for i, b in enumerate(bboxes or []) if b is bb0), 0)
-        ref0 = bbox_ref_tags.get(bb0.get("id") or f"idx_{bb0_idx}", "")
-        if ref0 and is_tryon_bbox(bb0, translate_to_en=translate_to_en):
-            raw_p0 = str(bb0.get("prompt") or "").strip()
-            tr_p0 = _normalize_en(raw_p0, translate_to_en=translate_to_en) if raw_p0 else ""
-            return build_direct_tryon_prompt(
-                primary_tag="image 1",
-                ref_tag=ref0,
-                extra_prompt=tr_p0,
-                global_edit_prompt=base_text,
+    vis_bbs_all = [(i, b) for i, b in enumerate(bboxes or []) if b.get("visible", True)]
+    has_text_el = any(el.get("type") == "text" for el in raw_elements)
+    if (not is_t2i) and (not has_text_el) and vis_bbs_all:
+        ref_set = {bbox_ref_tags.get(b.get("id") or f"idx_{i}", "") for i, b in vis_bbs_all}
+        if len(ref_set) == 1 and "" not in ref_set and all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_all):
+            ref0 = next(iter(ref_set))
+            ta_info = turnaround_info if isinstance(turnaround_info, dict) else {}
+            is_ta = bool(ta_info.get("is_turnaround")) and (
+                len(vis_bbs_all) >= 2 or float(vis_bbs_all[0][1].get("w", 0.0)) >= 0.45
             )
+            raw_prompts = [str(b.get("prompt") or "").strip() for _, b in vis_bbs_all if str(b.get("prompt") or "").strip()]
+            tr_p0 = _normalize_en(raw_prompts[0], translate_to_en=translate_to_en) if raw_prompts else ""
+            if is_ta:
+                return build_turnaround_tryon_prompt(
+                    primary_tag="image 1",
+                    ref_tag=ref0,
+                    panel_count=int(ta_info.get("panel_count", 3) or 3),
+                    has_closeup=bool(ta_info.get("has_closeup", False)),
+                    extra_prompt=tr_p0,
+                    global_edit_prompt=base_text,
+                )
+            if len(vis_bbs_all) == 1:
+                return build_direct_tryon_prompt(
+                    primary_tag="image 1",
+                    ref_tag=ref0,
+                    extra_prompt=tr_p0,
+                    global_edit_prompt=base_text,
+                )
 
     if not raw_elements:
         if (not is_t2i) and base_text and ("image 1" not in base_text.lower()):
@@ -1131,6 +1115,7 @@ def assemble_prompt(
     is_t2i: bool = False,
     primary_tag: str = "<image1>",
     use_json_bbox: bool = False,
+    turnaround_info: dict = None,
 ) -> str:
     bbox_ref_tags = bbox_ref_tags or {}
 
@@ -1143,6 +1128,7 @@ def assemble_prompt(
             bbox_ref_tags=bbox_ref_tags,
             translate_to_en=translate_to_en,
             is_t2i=is_t2i,
+            turnaround_info=turnaround_info,
         )
 
     if is_t2i:
@@ -1299,22 +1285,35 @@ def assemble_prompt(
         else:
             parts.insert(0, global_edit_text)
 
-    # Clean direct Try-On shortcut for single-BBox Try-On (eliminates 1,000+ chars of generic
-    # multi-box / animal-group boilerplate that diluted Try-On attention to ~50/50 reliability).
-    vis_bbs_edit = [b for b in (bboxes or []) if b.get("visible", True)]
-    if len(vis_bbs_edit) == 1 and (not text_lines):
-        bb0 = vis_bbs_edit[0]
-        bb0_idx = next((i for i, b in enumerate(bboxes or []) if b is bb0), 0)
-        ref0 = bbox_ref_tags.get(bb0.get("id") or f"idx_{bb0_idx}", "")
-        if ref0 and is_tryon_bbox(bb0, translate_to_en=translate_to_en):
-            raw_p0 = str(bb0.get("prompt") or "").strip()
-            tr_p0 = _normalize_en(raw_p0, translate_to_en=translate_to_en) if raw_p0 else ""
-            return build_direct_tryon_prompt(
-                primary_tag=primary_tag,
-                ref_tag=ref0,
-                extra_prompt=tr_p0,
-                global_edit_prompt=global_edit_text,
+    # Clean direct Try-On shortcut for single-subject OR multi-panel turnaround Virtual Try-On
+    # (eliminates 1,000+ chars of generic multi-box boilerplate that diluted Try-On attention).
+    vis_bbs_edit = [(i, b) for i, b in enumerate(bboxes or []) if b.get("visible", True)]
+    if vis_bbs_edit and (not text_lines):
+        ref_set = {bbox_ref_tags.get(b.get("id") or f"idx_{i}", "") for i, b in vis_bbs_edit}
+        if len(ref_set) == 1 and "" not in ref_set and all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_edit):
+            ref0 = next(iter(ref_set))
+            ta_info = turnaround_info if isinstance(turnaround_info, dict) else {}
+            is_ta = bool(ta_info.get("is_turnaround")) and (
+                len(vis_bbs_edit) >= 2 or float(vis_bbs_edit[0][1].get("w", 0.0)) >= 0.45
             )
+            raw_prompts = [str(b.get("prompt") or "").strip() for _, b in vis_bbs_edit if str(b.get("prompt") or "").strip()]
+            tr_p0 = _normalize_en(raw_prompts[0], translate_to_en=translate_to_en) if raw_prompts else ""
+            if is_ta:
+                return build_turnaround_tryon_prompt(
+                    primary_tag=primary_tag,
+                    ref_tag=ref0,
+                    panel_count=int(ta_info.get("panel_count", 3) or 3),
+                    has_closeup=bool(ta_info.get("has_closeup", False)),
+                    extra_prompt=tr_p0,
+                    global_edit_prompt=global_edit_text,
+                )
+            if len(vis_bbs_edit) == 1:
+                return build_direct_tryon_prompt(
+                    primary_tag=primary_tag,
+                    ref_tag=ref0,
+                    extra_prompt=tr_p0,
+                    global_edit_prompt=global_edit_text,
+                )
 
     if bbox_lines:
         n_reg = len(bbox_lines)
@@ -1480,10 +1479,10 @@ def compute_cluster_crop_rect(cluster: dict, cw: int, ch: int, is_remove: bool =
             cy2 = min(ch, cy1 + min_rem_h)
             cy1 = max(0, cy2 - min_rem_h)
     else:
-        # Calibrated proportional padding (~8% headroom, ~14% ground/shadow room -> ~82% box height fill)
-        # Gives full-res crops ample bottom margin for subject bases & grounded contact shadows without hitting crop envelope.
-        pad_top = max(5, int(round(bh * 0.08)))
-        pad_bot = max(10, int(round(bh * 0.18)))
+        # Tightly calibrated proportional padding (~6% headroom, ~9% ground/shadow room -> ~87% box height fill)
+        # Compensates for diffusion models' natural ~85% framing margin so the subject fills 96-100% of the drawn BBox.
+        pad_top = max(4, int(round(bh * 0.06)))
+        pad_bot = max(6, int(round(bh * 0.09)))
         # Balanced horizontal context (~28% each side -> ~64% box width fill, keeps local surroundings)
         pad_x = max(8, int(round(bw * 0.28)))
 
@@ -1590,8 +1589,7 @@ def compute_crop_work_dims(
 ):
     ar = float(crop_w) / float(max(1, crop_h))
     if is_draft:
-        min_draft_long = 512 if (int(multiple or 16) >= 32 and int(min_long_override or 0) >= 1024) else 256
-        target_long = min(640, max(min_draft_long, max(crop_w, crop_h)))
+        target_long = min(640, max(256, max(crop_w, crop_h)))
     else:
         base_long = min(2048, max(768, max(crop_w, crop_h), int(round(enc_resolution * 0.68))))
         target_long = max(base_long, int(min_long_override or 0))
@@ -1957,7 +1955,7 @@ def _estimate_nonrigid_boundary_flow_field(
         )
         err_before = np.abs(g_s.astype(np.float32) - o_s.astype(np.float32))
         err_after = np.abs(g_warp_s - o_s.astype(np.float32))
-        good_flow = (err_before < 22.0) & (err_after <= err_before + 1.5) & (err_after < 18.0)
+        good_flow = (err_after <= err_before + 1.5) & (err_after < 20.0)
 
         wx = (u_anchor & good_flow).astype(np.float32) * wx_edge
         wy = (u_anchor & good_flow).astype(np.float32) * wy_edge
@@ -2004,40 +2002,6 @@ def _estimate_nonrigid_boundary_flow_field(
     return None
 
 
-
-
-def _compute_shift_invariant_fg_diff(gen_rgb: np.ndarray, orig_rgb: np.ndarray, radius: int = 2) -> np.ndarray:
-    """True 2D vector RGB shift-invariant difference: compares coherent (dy, dx) background pixels
-    so high-contrast building/tree edges never punch holes through solid colored subjects."""
-    h, w = orig_rgb.shape[:2]
-    pad = max(1, int(radius))
-    orig_pad = np.pad(orig_rgb.astype(np.float32), ((pad, pad), (pad, pad), (0, 0)), mode="edge")
-    gen_f = gen_rgb.astype(np.float32)
-    min_dist = np.full((h, w), 1e9, dtype=np.float32)
-    offsets = [
-        (0, 0), (-1, 0), (1, 0), (0, -1), (0, 1),
-        (-1, -1), (-1, 1), (1, -1), (1, 1),
-    ]
-    if pad >= 2:
-        offsets.extend([(-2, 0), (2, 0), (0, -2), (0, 2)])
-    for dy, dx in offsets:
-        shifted = orig_pad[pad + dy : pad + dy + h, pad + dx : pad + dx + w]
-        diff = np.abs(gen_f - shifted)
-        dist = 0.65 * np.mean(diff, axis=2) + 0.35 * np.max(diff, axis=2)
-        min_dist = np.minimum(min_dist, dist)
-    return cv2.GaussianBlur(min_dist, (5, 5), 0, borderType=cv2.BORDER_REPLICATE)
-
-
-def _fill_binary_holes_u8(mask_u8: np.ndarray) -> np.ndarray:
-    """Fill all enclosed interior holes inside a binary uint8 mask (0 / 255)."""
-    h, w = mask_u8.shape[:2]
-    padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
-    padded[1 : h + 1, 1 : w + 1] = np.where(mask_u8 > 0, 255, 0).astype(np.uint8)
-    flood = padded.copy()
-    ff_mask = np.zeros((h + 4, w + 4), dtype=np.uint8)
-    cv2.floodFill(flood, ff_mask, (0, 0), 255)
-    holes = cv2.bitwise_not(flood)[1 : h + 1, 1 : w + 1]
-    return cv2.bitwise_or(padded[1 : h + 1, 1 : w + 1], holes)
 
 
 def stitch_cluster_crop_onto_canvas(
@@ -2111,7 +2075,6 @@ def stitch_cluster_crop_onto_canvas(
 
     # Apply ECC + Flow in ONE SINGLE Lanczos-4 remap pass directly from untouched `gen_crop`
     # (0 resampling passes if neither ECC nor Flow triggered -> maximum fur/hair sharpness!)
-    oob_guard = None
     if w_ecc is not None or flow_res is not None:
         mx, my = np.meshgrid(np.arange(crop_w, dtype=np.float32), np.arange(crop_h, dtype=np.float32))
         if flow_res is not None:
@@ -2133,25 +2096,13 @@ def stitch_cluster_crop_onto_canvas(
             map_x = qx.astype(np.float32)
             map_y = qy.astype(np.float32)
 
-        oob_raw = (
-            (map_x < 0.5)
-            | (map_x > float(crop_w) - 1.5)
-            | (map_y < 0.5)
-            | (map_y > float(crop_h) - 1.5)
-        ).astype(np.float32)
-        if float(oob_raw.max()) > 0.5:
-            oob_dil = cv2.dilate(oob_raw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-            oob_guard = np.clip(cv2.GaussianBlur(oob_dil, (9, 9), 2.0, borderType=cv2.BORDER_REPLICATE), 0.0, 1.0)
-        else:
-            oob_guard = None
-
         gen_crop = np.clip(
             cv2.remap(
                 gen_crop,
                 map_x,
                 map_y,
                 interpolation=cv2.INTER_LANCZOS4,
-                borderMode=cv2.BORDER_REFLECT_101,
+                borderMode=cv2.BORDER_REPLICATE,
             ),
             0.0,
             255.0,
@@ -2173,26 +2124,13 @@ def stitch_cluster_crop_onto_canvas(
     core_soft = cv2.GaussianBlur(core_dil, (k_blur, k_blur), 0, borderType=cv2.BORDER_REPLICATE)
     core_soft = np.maximum(core_soft, core)
 
-    # 4) Pre-compute shift-invariant foreground diff AND structural gradient diff so protruding
-    #    subjects never poison tone matching, while pure color/tint shifts on empty walls STILL get corrected.
-    si_blur_pre = _compute_shift_invariant_fg_diff(gen_crop, orig_crop, radius=2)
-    orig_gray_s4 = orig_crop[:, :, 0] * 0.299 + orig_crop[:, :, 1] * 0.587 + orig_crop[:, :, 2] * 0.114
-    gen_gray_s4 = gen_crop[:, :, 0] * 0.299 + gen_crop[:, :, 1] * 0.587 + gen_crop[:, :, 2] * 0.114
-    ogx = cv2.Sobel(orig_gray_s4, cv2.CV_32F, 1, 0, ksize=3)
-    ogy = cv2.Sobel(orig_gray_s4, cv2.CV_32F, 0, 1, ksize=3)
-    ggx = cv2.Sobel(gen_gray_s4, cv2.CV_32F, 1, 0, ksize=3)
-    ggy = cv2.Sobel(gen_gray_s4, cv2.CV_32F, 0, 1, ksize=3)
-    grad_diff_s4 = cv2.GaussianBlur(
-        np.hypot(ggx - ogx, ggy - ogy) * 0.25, (7, 7), 0, borderType=cv2.BORDER_REPLICATE
-    )
-
+    # 4) Spatially-Varying Boundary Illumination/Tone Matching (cancels local wall/under-desk/floor VAE bias!)
     ring_w = max(10, min(26, int(feather_px) + 10))
     k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_w * 2 + 1, ring_w * 2 + 1))
     outer_ring = (cv2.dilate(core_dil, k_ring, iterations=1) > 0.5) & (core_soft < 0.02)
-    bg_ring = outer_ring & ((si_blur_pre < 18.0) | ((grad_diff_s4 < 10.0) & (si_blur_pre < 38.0)))
-    if int(bg_ring.sum()) >= 32:
-        bias_obs = np.clip(orig_crop - gen_crop, -30.0, 30.0).astype(np.float32)
-        w_ring = bg_ring.astype(np.float32)
+    if int(outer_ring.sum()) >= 32:
+        bias_obs = np.clip(orig_crop - gen_crop, -18.0, 18.0).astype(np.float32)
+        w_ring = outer_ring.astype(np.float32)
         sig_b1 = max(16.0, min(64.0, float(min(crop_h, crop_w)) * 0.11))
         den_b1 = cv2.GaussianBlur(w_ring, (0, 0), sig_b1, borderType=cv2.BORDER_REPLICATE) + 1e-6
         sig_b2 = max(7.0, sig_b1 * 0.35)
@@ -2204,7 +2142,7 @@ def stitch_cluster_crop_onto_canvas(
             bf2 = cv2.GaussianBlur(bias_obs[:, :, ch_i] * w_ring, (0, 0), sig_b2, borderType=cv2.BORDER_REPLICATE) / (den_b2 + 1e-6)
             bias_field[:, :, ch_i] = bf2 * b2_w + bf1 * (1.0 - b2_w)
         bias_field = cv2.GaussianBlur(bias_field, (0, 0), 5.0, borderType=cv2.BORDER_REPLICATE)
-        gen_crop = np.clip(gen_crop + np.clip(bias_field, -28.0, 28.0), 0.0, 255.0)
+        gen_crop = np.clip(gen_crop + np.clip(bias_field, -16.0, 16.0), 0.0, 255.0)
     else:
         perim = np.zeros((crop_h, crop_w), dtype=bool)
         bw_p = min(14, max(4, min(crop_h, crop_w) // 8))
@@ -2216,7 +2154,7 @@ def stitch_cluster_crop_onto_canvas(
             perim[:, :bw_p] = True
         if cx2 < cw:
             perim[:, -bw_p:] = True
-        perim = perim & (core_soft < 0.02) & (si_blur_pre < 18.0)
+        perim = perim & (core_soft < 0.02)
         if int(perim.sum()) >= 32:
             diff_med = np.median(orig_crop[perim] - gen_crop[perim], axis=0)
             shift = np.clip(diff_med, -10.0, 10.0).reshape(1, 1, 3)
@@ -2237,93 +2175,96 @@ def stitch_cluster_crop_onto_canvas(
     env_x = np.ones((crop_w,), dtype=np.float32)
     env_y = np.ones((crop_h,), dtype=np.float32)
     if cx1 > 0 and left_avail > 2:
-        r = max(3, min(24, int(left_avail * 0.35)))
+        r = max(4, min(40, int(left_avail * 0.65)))
         env_x[:r] = np.minimum(env_x[:r], _cosine_ramp(r))
     if cx2 < cw and right_avail > 2:
-        r = max(3, min(24, int(right_avail * 0.35)))
+        r = max(4, min(40, int(right_avail * 0.65)))
         env_x[crop_w - r:] = np.minimum(env_x[crop_w - r:], _cosine_ramp(r)[::-1])
     if cy1 > 0 and top_avail > 2:
-        r = max(3, min(20, int(top_avail * 0.35)))
+        r = max(4, min(36, int(top_avail * 0.65)))
         env_y[:r] = np.minimum(env_y[:r], _cosine_ramp(r))
     if cy2 < ch and bot_avail > 2:
-        r = max(3, min(20, int(bot_avail * 0.35)))
+        r = max(4, min(36, int(bot_avail * 0.65)))
         env_y[crop_h - r:] = np.minimum(env_y[crop_h - r:], _cosine_ramp(r)[::-1])
 
     envelope = env_y[:, None] * env_x[None, :]
 
-    # Re-evaluate true 2D vector RGB shift-invariant diff after tone matching
-    si_blur = _compute_shift_invariant_fg_diff(gen_crop, orig_crop, radius=2)
-    # Robust, capped background noise floor (75th pct of genuinely unchanged `bg_ring`, capped <= 12.0)
-    if int(bg_ring.sum()) >= 32:
-        ring_noise = min(12.0, float(np.percentile(si_blur[bg_ring], 75)))
-    elif int(outer_ring.sum()) >= 32:
-        ring_noise = min(12.0, float(np.percentile(si_blur[outer_ring], 50)))
-    else:
-        ring_noise = 5.0
-
-    prot_conn = np.zeros((crop_h, crop_w), dtype=np.float32)
+    si_blur = None
+    ring_p95 = 6.0
     if is_remove_only:
+        # Allow a tight connected protrusion band (up to ~12px) outside `core` so protruding
+        # object parts (e.g. animal ears or stand feet sticking slightly past the Remove box)
+        # that the model cleanly erased are NOT pasted back from orig_crop.
         ext_rem_px = max(5, min(14, eff_feath + 5))
         k_ext_r = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ext_rem_px * 2 + 1, ext_rem_px * 2 + 1))
         outer_band_r = (cv2.dilate(core, k_ext_r, iterations=1) > 0.5) & (core < 0.5)
-        prot_thr_r = min(28.0, max(14.0, ring_noise * 2.0 + 6.0))
-        prot_bin_r = ((si_blur > prot_thr_r) & outer_band_r).astype(np.uint8)
+        k_si_r = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        si_rgb_r = np.mean(
+            np.maximum(
+                np.maximum(0.0, gen_crop - cv2.dilate(orig_crop, k_si_r)),
+                np.maximum(0.0, cv2.erode(orig_crop, k_si_r) - gen_crop),
+            ),
+            axis=2,
+        ).astype(np.float32)
+        si_blur_r = cv2.GaussianBlur(si_rgb_r, (5, 5), 0, borderType=cv2.BORDER_REPLICATE)
+        ring_p95_r = float(np.percentile(si_blur_r[outer_ring], 95)) if int(outer_ring.sum()) >= 32 else 6.0
+        prot_thr_r = min(32.0, max(14.0, ring_p95_r * 1.9 + 6.0))
+        prot_bin_r = ((si_blur_r > prot_thr_r) & outer_band_r).astype(np.uint8)
         prot_seed_r = np.maximum(prot_bin_r, (core > 0.5).astype(np.uint8))
         num_pr, pr_lbl = cv2.connectedComponents(prot_seed_r, connectivity=8)
         core_bool_r = (core > 0.5)
+        prot_conn_r = np.zeros((crop_h, crop_w), dtype=np.float32)
         for pid in range(1, num_pr):
             pcm = (pr_lbl == pid)
             if np.any(pcm & core_bool_r):
-                prot_conn[pcm] = 1.0
-        prot_soft_r = cv2.GaussianBlur(prot_conn, (7, 7), 0, borderType=cv2.BORDER_REPLICATE)
+                prot_conn_r[pcm] = 1.0
+        prot_soft_r = cv2.GaussianBlur(prot_conn_r, (7, 7), 0, borderType=cv2.BORDER_REPLICATE)
         alpha = np.maximum(core_soft, prot_soft_r) * envelope
     else:
-        # Additive-ONLY connected-component protrusion guard: scales proportionally with box size
-        # (both Draft and Full!) so high-res Full crops never hard-clip protruding subject bases at 18px,
-        # while strictly ignoring disconnected background changes outside `core`.
-        if is_replace_any:
-            ext_px = max(4, min(28, max(eff_feath, int(round(min_box_side * 0.05)))))
-        else:
-            max_avail_pad = max(14, min(112, max(top_avail, bot_avail, left_avail, right_avail)))
-            ext_px = max(10, min(max_avail_pad, max(eff_feath + 6, int(round(min_box_side * 0.18)))))
+        # Additive-ONLY protrusion guard: NEVER carves holes inside `core_soft`, ONLY extends
+        # smoothly by a few pixels outside `core` if a newly generated subject's hair/ear/foot
+        # strongly protrudes past the drawn box boundary.
+        ext_px = max(3, min(8, eff_feath)) if is_replace_any else max(4, min(12, eff_feath + 3))
         k_ext = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ext_px * 2 + 1, ext_px * 2 + 1))
         outer_band = (cv2.dilate(core, k_ext, iterations=1) > 0.5) & (core < 0.5)
 
-        prot_thr = min(22.0, max(10.5, ring_noise * 1.85 + 4.5))
-        orig_lum_c = orig_crop[:, :, 0] * 0.2126 + orig_crop[:, :, 1] * 0.7152 + orig_crop[:, :, 2] * 0.0722
-        gen_lum_c = gen_crop[:, :, 0] * 0.2126 + gen_crop[:, :, 1] * 0.7152 + gen_crop[:, :, 2] * 0.0722
-        y_base_core = int(ys_c.max()) if len(ys_c) else crop_h
-        yy_grid = np.arange(crop_h, dtype=np.int32)[:, None]
-        shadow_dark = (
-            (yy_grid >= max(0, y_base_core - 6))
-            & ((orig_lum_c - gen_lum_c) > max(11.0, ring_noise * 1.6 + 4.0))
-            & outer_band
-        )
-        prot_bin = (((si_blur > prot_thr) & outer_band) | shadow_dark).astype(np.uint8) * 255
-        k_close_p = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-        prot_seed = np.maximum(prot_bin, (core > 0.5).astype(np.uint8) * 255)
-        prot_seed = _fill_binary_holes_u8(cv2.morphologyEx(prot_seed, cv2.MORPH_CLOSE, k_close_p))
-        num_p, p_lbl = cv2.connectedComponents((prot_seed > 0).astype(np.uint8), connectivity=8)
+        k_si = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        si_rgb = np.mean(
+            np.maximum(
+                np.maximum(0.0, gen_crop - cv2.dilate(orig_crop, k_si)),
+                np.maximum(0.0, cv2.erode(orig_crop, k_si) - gen_crop),
+            ),
+            axis=2,
+        ).astype(np.float32)
+        si_blur = cv2.GaussianBlur(si_rgb, (5, 5), 0, borderType=cv2.BORDER_REPLICATE)
+
+        if int(outer_ring.sum()) >= 32:
+            ring_p95 = float(np.percentile(si_blur[outer_ring], 95))
+        else:
+            ring_p95 = 6.0
+        prot_thr = min(38.0, max(18.0, ring_p95 * 2.2 + 8.0))
+
+        prot_bin = ((si_blur > prot_thr) & outer_band).astype(np.uint8)
+        prot_seed = np.maximum(prot_bin, (core > 0.5).astype(np.uint8))
+        num_p, p_lbl = cv2.connectedComponents(prot_seed, connectivity=8)
         core_bool = (core > 0.5)
-        conn_u8 = np.zeros((crop_h, crop_w), dtype=np.uint8)
+        prot_conn = np.zeros((crop_h, crop_w), dtype=np.float32)
         for pid in range(1, num_p):
             pcm = (p_lbl == pid)
             if np.any(pcm & core_bool):
-                conn_u8[pcm] = 255
-        prot_conn = (_fill_binary_holes_u8(conn_u8) > 0).astype(np.float32)
+                prot_conn[pcm] = 1.0
         prot_soft = cv2.GaussianBlur(prot_conn, (7, 7), 0, borderType=cv2.BORDER_REPLICATE)
         alpha = np.maximum(core_soft, prot_soft) * envelope
 
         # Box-size-proportional inward perimeter smoothing ONLY on empty wall/baseboard/floor edges
-        # (capped `edge_subj_thr` ensures subjects touching the BBox edge are NEVER eroded!)
+        # (skipped on small boxes < 96px and uses sensitive fur/paw protection threshold so thin fur never fades!)
         if min_box_side >= 96:
             in_strip_px = max(3, min(10, int(round(min_box_side * 0.032))))
             k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (in_strip_px * 2 + 1, in_strip_px * 2 + 1))
             core_inner = cv2.erode(core, k_in, iterations=1)
             if float(core_inner.max()) > 0.5:
                 perim_strip = (core > 0.5) & (core_inner < 0.5)
-                edge_subj_thr = min(16.0, max(6.0, ring_noise * 1.15 + 2.0))
-                has_subj_on_edge = (si_blur > edge_subj_thr) & perim_strip
+                has_subj_on_edge = (si_blur > max(6.0, ring_p95 * 1.15 + 2.0)) & perim_strip
                 soft_core_in = cv2.GaussianBlur(
                     core_inner,
                     (in_strip_px * 2 + 1, in_strip_px * 2 + 1),
@@ -2338,43 +2279,6 @@ def stitch_cluster_crop_onto_canvas(
                 relaxed_core = np.where(perim_strip, np.maximum(soft_core_in, core * keep_edge), alpha)
                 alpha = np.minimum(alpha, relaxed_core)
 
-    # Subject-aware interior background protection for Add/Edit BBoxes:
-    # Prevents empty wall/window/poster corners inside a large BBox from pasting subtle crop tint shifts
-    # as visible rectangular boxes, while keeping 100% of placed subjects, protrusions, hair/fur, and cast shadows.
-    if (not is_remove_only) and (not is_replace_any) and min_box_side >= 48:
-        core_area_px = int((core > 0.5).sum())
-        if core_area_px >= 196:
-            orig_lum_in = orig_crop[:, :, 0] * 0.2126 + orig_crop[:, :, 1] * 0.7152 + orig_crop[:, :, 2] * 0.0722
-            gen_lum_in = gen_crop[:, :, 0] * 0.2126 + gen_crop[:, :, 1] * 0.7152 + gen_crop[:, :, 2] * 0.0722
-            in_subj_thr = min(22.0, max(11.0, ring_noise * 1.75 + 4.5))
-            in_shadow = ((orig_lum_in - gen_lum_in) > max(13.0, ring_noise * 1.65 + 5.0))
-            in_fg_raw = (
-                ((si_blur > in_subj_thr) | (grad_diff_s4 > 16.0) | in_shadow)
-                & ((core > 0.5) | (prot_conn > 0.5))
-            ).astype(np.uint8) * 255
-            k_in_op = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            k_in_cl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-            in_fg_clean = cv2.morphologyEx(in_fg_raw, cv2.MORPH_OPEN, k_in_op)
-            in_fg_closed = _fill_binary_holes_u8(cv2.morphologyEx(in_fg_clean, cv2.MORPH_CLOSE, k_in_cl))
-            fg_cov = float((in_fg_closed[core > 0.5] > 0).sum()) / float(max(1, core_area_px))
-            if 0.08 <= fg_cov <= 0.90:
-                pad_fg = max(8, min(26, int(round(min_box_side * 0.065))))
-                k_fg_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_fg * 2 + 1, pad_fg * 2 + 1))
-                in_fg_dil = cv2.dilate(in_fg_closed, k_fg_dil, iterations=1)
-                in_fg_dil = _fill_binary_holes_u8(in_fg_dil)
-                sig_fg = max(5.0, min(14.0, float(pad_fg) * 0.55))
-                in_fg_soft = np.clip(
-                    cv2.GaussianBlur((in_fg_dil > 0).astype(np.float32), (0, 0), sig_fg, borderType=cv2.BORDER_REPLICATE),
-                    0.0,
-                    1.0,
-                )
-                in_fg_soft = np.maximum(in_fg_soft, np.maximum((in_fg_closed > 0).astype(np.float32), prot_conn))
-                alpha = alpha * in_fg_soft
-
-    # Never paste out-of-bounds remapped border-replicated stripes onto the canvas edge
-    if oob_guard is not None:
-        alpha = alpha * (1.0 - oob_guard)
-
     if prev_fg_core_mask is not None:
         prev_sub = prev_fg_core_mask[cy1:cy2, cx1:cx2]
         protect = np.clip(1.0 - prev_sub * (1.0 - core_soft), 0.0, 1.0)
@@ -2384,7 +2288,7 @@ def stitch_cluster_crop_onto_canvas(
 
     # 5) Subject-Protected 2-Band Multi-Band Blending (Burt & Adelson):
     #    - Low-frequency lighting/wall/floor tone blends smoothly over a box-proportional sigma -> ZERO BBox stripe!
-    #    - Inside `core` AND connected subject protrusions, foreground pixels lock alpha_lo=1.0 -> ZERO background washout!
+    #    - Inside `core`, any foreground subject pixel (fur/paws/clothes) locks alpha_lo=1.0 -> ZERO background washout halo!
     #    - High-frequency edges/textures transition sharply along `alpha` -> ZERO double-vision ghosting!
     sig_freq = max(4.0, min(10.0, float(min_box_side) * 0.038, float(eff_feath) * 0.90))
     orig_lo = cv2.GaussianBlur(orig_crop, (0, 0), sig_freq, borderType=cv2.BORDER_REPLICATE)
@@ -2395,8 +2299,8 @@ def stitch_cluster_crop_onto_canvas(
     sig_lo_alpha = max(4.0, min(16.0, float(min_box_side) * 0.045))
     alpha_lo = np.clip(cv2.GaussianBlur(alpha, (0, 0), sig_lo_alpha, borderType=cv2.BORDER_REPLICATE), 0.0, 1.0)
     if (not is_remove_only) and si_blur is not None:
-        subj_lo_thr = min(18.0, max(8.5, ring_noise * 1.35 + 2.5))
-        subj_inside = ((si_blur > subj_lo_thr) & ((core > 0.5) | (prot_conn > 0.5))).astype(np.float32)
+        subj_lo_thr = max(8.5, ring_p95 * 1.35 + 2.5)
+        subj_inside = ((si_blur > subj_lo_thr) & (core > 0.5)).astype(np.float32)
         if float(subj_inside.max()) > 0.5:
             subj_inside = cv2.dilate(subj_inside, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
             subj_protect_lo = np.clip(cv2.GaussianBlur(subj_inside, (5, 5), 0, borderType=cv2.BORDER_REPLICATE), 0.0, 1.0)
@@ -2430,51 +2334,39 @@ def bbox_to_1000_yx(x: float, y: float, w: float, h: float) -> list:
 
 
 def describe_crop_ambient_lighting(crop_rgb_u8: np.ndarray) -> str:
-    """Estimate ambient lighting cues ONLY from low-saturation neutral surfaces (walls, grays,
-    pavement, highlights) so warm wooden furniture or colored objects never trigger false
-    'orange-golden sunlight' or 'outdoor sunlight' relighting inside indoor rooms."""
+    """Estimate concise ambient exposure & color-cast cues from the target crop so
+    Per-BBox Crop backends (e.g. MiniMax-H3) physically relight studio-lit references
+    instead of pasting bright neutral-white studio lighting into dark/warm/cool scenes."""
     if crop_rgb_u8 is None or crop_rgb_u8.size == 0:
         return ""
     arr = crop_rgb_u8.astype(np.float32)
     luma = arr[:, :, 0] * 0.2126 + arr[:, :, 1] * 0.7152 + arr[:, :, 2] * 0.0722
     luma_med = float(np.median(luma))
-    luma_p15 = float(np.percentile(luma, 15))
     luma_p90 = float(np.percentile(luma, 90))
-    dyn_range = luma_p90 - luma_p15
-
-    hsv = cv2.cvtColor(crop_rgb_u8, cv2.COLOR_RGB2HSV)
-    sat = hsv[:, :, 1].astype(np.float32)
-    neutral_mask = (sat < 55.0) & (luma > 35.0) & (luma < 245.0)
-    if int(neutral_mask.sum()) >= max(64, int(arr.shape[0] * arr.shape[1] * 0.04)):
-        sample_px = arr[neutral_mask]
-    else:
-        hi_m = luma >= np.percentile(luma, 70)
-        sample_px = arr[hi_m] if int(hi_m.sum()) >= 32 else arr.reshape(-1, 3)
-
-    r_m = float(np.median(sample_px[:, 0]))
-    g_m = float(np.median(sample_px[:, 1]))
-    b_m = float(np.median(sample_px[:, 2]))
+    r_m = float(np.mean(arr[:, :, 0]))
+    g_m = float(np.mean(arr[:, :, 1]))
+    b_m = float(np.mean(arr[:, :, 2]))
     warm_ratio = r_m / max(1.0, b_m)
     cool_ratio = b_m / max(1.0, r_m)
 
-    if luma_med < 78.0 and warm_ratio >= 1.48:
+    if luma_med < 90.0 and warm_ratio >= 1.45:
         if luma_p90 >= 135.0:
             return (
-                "dark night scene illuminated by warm orange-amber light, "
-                "with warm rim light on lit sides and deep dark shadows on unlit sides"
+                "dark night scene illuminated by intense warm orange-amber light and glow, "
+                "with warm orange-red reflections and rim light on lit surfaces and deep dark shadows on unlit sides"
             )
-        return "dim warm-lit night/evening scene with warm ambient color cast and deep shadows"
-    if luma_med < 70.0:
-        if cool_ratio >= 1.22:
-            return "dark cool-blue night scene with dim bluish ambient light and deep shadows"
-        return "dark low-light environment with deep shadows and subdued ambient exposure"
-    if warm_ratio >= 1.42 and r_m > g_m * 1.15:
-        return "warm golden ambient lighting with matching warm highlights and soft natural shadows"
-    if cool_ratio >= 1.28 and b_m > g_m * 1.08:
-        return "cool blue-tinted ambient lighting with matching cool highlights and natural shadows"
-    if dyn_range >= 115.0 and luma_p90 >= 180.0:
-        return "natural directional light with realistic grounded contact shadows and matching local contrast"
-    return "matching the exact existing ambient light, exposure, color temperature, and natural grounded contact shadows"
+        return (
+            "dim warm-lit night/evening scene with strong orange-amber ambient color cast and deep shadows"
+        )
+    if luma_med < 78.0:
+        if cool_ratio >= 1.18:
+            return "dark cool-blue night scene with dim bluish ambient light and deep dark shadows"
+        return "dark low-light night environment with deep shadows and subdued ambient exposure"
+    if warm_ratio >= 1.38 and r_m > g_m * 1.12:
+        return "strong warm orange-golden ambient lighting, warm highlights, and rich colored shadows"
+    if cool_ratio >= 1.25 and b_m > g_m * 1.05:
+        return "cool blue-tinted ambient lighting, cool highlights, and cool shadows"
+    return ""
 
 
 def build_edit_cluster_prompt(
@@ -2493,7 +2385,6 @@ def build_edit_cluster_prompt(
     precleared_remove: bool = False,
     scene_context: str = "",
     ambient_lighting: str = "",
-    backend_id: str = "",
 ):
     """Build a direct, pose-aware edit instruction & isolated reference list for a single BBox crop
     (used by MiniMax-H3-Image and FLUX 3 Image Klein)."""
@@ -2551,165 +2442,11 @@ def build_edit_cluster_prompt(
         raw_p = str(bb.get("prompt") or "").strip()
         tr_p = _maybe_tr(raw_p)
 
-        # Dedicated concise natural-language prompts for Ideogram 4.6 dev (`Ideogram46MagicPrompt`):
-        # Official Ideogram 4.6 Prompting Guide (`docs/prompting.md`):
-        #   - Describe ONLY the edit cleanly in short natural English (no ALL-CAPS headers,
-        #     no hypothetical `if turnaround sheet...` clauses, no coordinate percentage spam).
-        #   - Name `image 1` and `image 2` explicitly, state size/position in plain words,
-        #     and clearly state that the rest of `image 1` stays unchanged.
-        if str(backend_id or "").strip().lower() == "ideogram_46":
-            box_rm = " Remove the colored bounding box outline and number label." if draw_boxes else ""
-            atmo_note = ""
-            is_air_ideo = is_airborne_prompt(raw_p, tr_p)
-
-            if act == "remove":
-                rem_t = _maybe_tr(extract_remove_target(raw_p)) if raw_p else ""
-                if bb.get("_auto_text_erase"):
-                    clauses.append(
-                        f"Completely remove all text, letters, and typography in the center of {primary_tag} and reconstruct "
-                        f"a clean, blank, continuous surface (signboard, paper, wall, or background) matching the surrounding "
-                        f"texture, color, perspective, and lighting, with zero leftover letters or new text, keeping everything else in {primary_tag} unchanged."
-                    )
-                elif precleared_remove:
-                    clauses.append(
-                        f"Cleanly fill the blurred area in the center of {primary_tag} with continuous natural background "
-                        f"matching the surrounding texture, perspective, and lighting, keeping everything else in {primary_tag} unchanged."
-                    )
-                else:
-                    t_str = f"the {rem_t}" if rem_t else "the central foreground object"
-                    clauses.append(
-                        f"Remove {t_str} and its shadow from {primary_tag} and seamlessly fill the area with the natural "
-                        f"background behind it, keeping everything else in {primary_tag} unchanged.{box_rm}"
-                    )
-            elif ref_tag:
-                pv = _analyze_pose_and_view(raw_p, tr_p)
-                front_pose_phrase = (
-                    f"rotated to face directly straight toward the camera (symmetrical head-on front view looking "
-                    f"straight at the viewer, overriding its sideways orientation in {ref_tag})"
-                )
-                if act == "replace":
-                    if is_tryon_bbox(bb, translate_to_en=translate_to_en):
-                        clauses.append(
-                            build_direct_tryon_prompt(primary_tag=primary_tag, ref_tag=ref_tag, extra_prompt=tr_p)
-                        )
-                    elif tr_p and pv["is_front"]:
-                        clauses.append(
-                            f"Replace the central subject in {primary_tag} with the subject from {ref_tag}, "
-                            f"{tr_p.rstrip('. ')}, {front_pose_phrase}, in the same position and scale. "
-                            f"Remove the plain background from {ref_tag} and match the natural lighting, shadows, "
-                            f"and color tone of {primary_tag}.{atmo_note} "
-                            f"Keep the surrounding background of {primary_tag} unchanged.{box_rm}"
-                        )
-                    elif tr_p:
-                        clauses.append(
-                            f"Replace the central subject in {primary_tag} with the subject from {ref_tag}, {tr_p}, "
-                            f"in the same position and scale. Remove the plain background from {ref_tag} and match the "
-                            f"natural lighting, shadows, and color tone of {primary_tag}.{atmo_note} "
-                            f"Keep the surrounding background of {primary_tag} unchanged.{box_rm}"
-                        )
-                    else:
-                        clauses.append(
-                            f"Replace the central subject in {primary_tag} with the subject from {ref_tag} in the exact "
-                            f"same position, orientation, and scale. Remove the plain background from {ref_tag} and match "
-                            f"the natural lighting, shadows, and color tone of {primary_tag}.{atmo_note} "
-                            f"Keep the surrounding background of {primary_tag} unchanged.{box_rm}"
-                        )
-                else:
-                    if tr_p and pv["is_rear"]:
-                        seat_p = "sitting naturally" if pv["is_sitting"] else "facing away from the camera"
-                        clauses.append(
-                            f"Add the single subject from {ref_tag} prominently in the center of {primary_tag}, {seat_p} and seen "
-                            f"completely from behind (back view), sized to fill about three-quarters of the height of {primary_tag} "
-                            f"with clear margin above and below so the entire subject and its shadow stay inside the frame. "
-                            f"Remove the plain background from {ref_tag} and relight it to match the exact light direction, "
-                            f"shading, shadows, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
-                            f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
-                        )
-                    elif tr_p and pv["is_front"]:
-                        air_note = (
-                            "suspended freely in mid-air with no added ground, road, or surface beneath it"
-                            if is_air_ideo
-                            else "so the entire subject and its grounded shadow stay completely inside the frame"
-                        )
-                        clauses.append(
-                            f"Add one single subject from {ref_tag} prominently in the center of {primary_tag}, "
-                            f"{tr_p.rstrip('. ')}, {front_pose_phrase}, "
-                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below, "
-                            f"{air_note}. "
-                            f"Remove the plain background from {ref_tag} and relight it to match the exact light direction, "
-                            f"shading, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
-                            f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
-                        )
-                    elif tr_p:
-                        air_note = (
-                            "suspended freely in mid-air with no added ground, road, or surface beneath it"
-                            if is_air_ideo
-                            else "so the entire subject and its grounded shadow stay completely inside the frame"
-                        )
-                        if pv["is_running"]:
-                            dyn_ideo = (
-                                f" Completely change the static standing pose and neutral expression from {ref_tag} into an active mid-stride running pose "
-                                f"(body leaning forward, one knee driven forward, back foot lifting off the ground, elbows bent and arms pumping, hair and outfit fluttering with motion)."
-                            )
-                        elif pv["is_dynamic"]:
-                            dyn_ideo = (
-                                f" Completely change the static standing pose and neutral expression from {ref_tag} into an active, expressive dynamic pose matching the description."
-                            )
-                        else:
-                            dyn_ideo = ""
-                        clauses.append(
-                            f"Add one single subject from {ref_tag} prominently in the center of {primary_tag}, {tr_p}, "
-                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below, "
-                            f"{air_note}.{dyn_ideo} "
-                            f"Remove the plain background from {ref_tag} and relight it to match the exact light direction, "
-                            f"shading, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
-                            f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
-                        )
-                    else:
-                        clauses.append(
-                            f"Add the subject from {ref_tag} prominently in the center of {primary_tag}, "
-                            f"sized to fill about three-quarters of the height of {primary_tag} with clear margin above and below "
-                            f"so the entire subject and its grounded shadow stay completely inside the frame. "
-                            f"Remove the plain background from {ref_tag} and relight it to match the exact light direction, "
-                            f"shading, cast shadows, reflections, atmospheric depth, and color tone of {primary_tag} so it blends seamlessly into the photo.{atmo_note} "
-                            f"Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
-                        )
-            elif act == "replace":
-                old_raw, new_raw = extract_replace_pair(raw_p)
-                if old_raw and new_raw:
-                    old_t, new_t = _maybe_tr(old_raw), _maybe_tr(new_raw)
-                else:
-                    old_t, new_t = "", _maybe_tr(extract_replace_target(raw_p))
-                if not new_t:
-                    continue
-                old_desc = f"the {old_t}" if old_t else "the main target item"
-                clauses.append(
-                    f"Replace {old_desc} in {primary_tag} with a realistic {new_t} in the exact same position, angle, "
-                    f"and scale, matching the natural lighting and shadows of {primary_tag} while keeping any supporting "
-                    f"stand and the surrounding background of {primary_tag} unchanged.{box_rm}"
-                )
-            else:
-                if not tr_p:
-                    continue
-                clauses.append(
-                    f"Add {tr_p} in the center of {primary_tag}, sized to fill most of the height of {primary_tag} "
-                    f"while staying cleanly inside the frame, matching the natural lighting, shadows, and perspective of "
-                    f"{primary_tag}.{atmo_note} Keep the existing background and everything else in {primary_tag} unchanged.{box_rm}"
-                )
-            continue
-
         if act == "remove":
             rem_t = _maybe_tr(extract_remove_target(raw_p)) if raw_p else ""
             rel_cx = rx + rw * 0.5
             pos_h = "on the left side of" if rel_cx < 0.42 else ("on the right side of" if rel_cx > 0.58 else "in the center of")
-            if bb.get("_auto_text_erase"):
-                clauses.append(
-                    f"Completely remove all underlying text, lettering, numbers, and typography {pos_h} {primary_tag} "
-                    f"and seamlessly reconstruct a completely clean, blank, continuous surface (signboard, paper, poster, wall, screen, or fabric) "
-                    f"matching the exact neighboring color, grain, lighting, and perspective, with ZERO leftover letters, smudges, seams, or hallucinated replacement text, "
-                    f"while keeping all surrounding objects and borders unchanged."
-                )
-            elif precleared_remove:
+            if precleared_remove:
                 clauses.append(
                     f"Completely clean and seamlessly reconstruct the blurred erased area {pos_h} {primary_tag} so it becomes "
                     f"pure continuous natural background (wall, baseboard, floor, desk surface, road, foliage, or sky) "
@@ -2751,23 +2488,25 @@ def build_edit_cluster_prompt(
             attrs = pv["appearance_attrs"]
             locks = f" {pv['lock_clause']}" if pv["lock_clause"] else ""
 
-            is_airborne = is_airborne_prompt(raw_p, tr_p)
+            env_bits = []
+            sc_clean = str(scene_context or "").strip().rstrip(".")
+            if sc_clean:
+                env_bits.append(sc_clean)
             amb_clean = str(ambient_lighting or "").strip().rstrip(".")
-            env_desc = f" ({amb_clean})" if amb_clean else ""
-            if is_airborne:
+            if amb_clean:
+                env_bits.append(amb_clean)
+            if env_bits:
+                env_desc = f" ({'; '.join(env_bits)})"
                 relight_clause = (
-                    f"RELIGHTING: completely discard any flat studio lighting or white backdrop from {ref_tag}; "
-                    f"physically relight ONLY the floating subject to match the exact existing light direction, highlights, shaded side, "
-                    f"color temperature, and contrast of {primary_tag}{env_desc}. "
-                    f"Keep the subject suspended freely in mid-air with NO fabricated ground, road, platform, or contact surface beneath it, "
-                    f"keeping the existing background buildings, sky, street, and surrounding color tone of {primary_tag} strictly unchanged."
+                    f"RELIGHTING & HARMONIZATION: completely discard the original studio lighting and bright white balance of {ref_tag}; "
+                    f"physically relight the entire subject from scratch to match the exact ambient light color, darkness/exposure, "
+                    f"directional glow, colored rim lighting, cast shadows, and atmospheric haze of {primary_tag}{env_desc} "
+                    f"so it integrates photorealistically into the environment with zero cutout or pasted-on appearance."
                 )
             else:
                 relight_clause = (
-                    f"RELIGHTING & GROUNDING: completely discard any flat studio lighting or white backdrop from {ref_tag}; "
-                    f"physically relight ONLY the placed subject to match the exact existing light direction, highlights, shaded side, "
-                    f"color temperature, and contrast of {primary_tag}{env_desc}, casting realistic grounded contact shadows onto the surface beneath it. "
-                    f"Keep the existing background wall, window, floor, and surrounding color tone of {primary_tag} strictly unchanged."
+                    f"LIGHTING & HARMONIZATION: strictly match the exact brightness, clean exposure, soft even lighting, "
+                    f"and neutral color balance of {primary_tag} (never darken, silhouette, backlight, or add heavy moody shadows)."
                 )
 
             if act == "replace":
@@ -2808,43 +2547,10 @@ def build_edit_cluster_prompt(
                             f"{relight_clause} Keep the surrounding scene identical to {primary_tag}."
                         )
                     elif is_natural_lang_backend:
-                        if pv["is_front"]:
-                            sym_f3 = "" if pv["is_dynamic"] else "symmetrical "
-                            front_rot_f3 = (
-                                f", rotated in 3D to face directly straight toward the camera in a {sym_f3}head-on front view "
-                                f"(overriding any angled orientation in {ref_tag})"
-                            )
-                        else:
-                            front_rot_f3 = ""
-
-                        if pv["is_running"]:
-                            pose_override_f3 = (
-                                f"COMPLETELY OVERRIDE the static upright standing pose and neutral expression from {ref_tag}: "
-                                f"re-pose the body into a dramatic, natural mid-stride running posture leaning forward with one knee raised forward, "
-                                f"the back foot pushing off the ground, elbows bent and arms pumping vigorously, clothing and hair fluttering with speed, "
-                                f"and an intense expressive face (do NOT stand straight or stiffly upright like {ref_tag}). "
-                            )
-                        elif pv["is_dynamic"]:
-                            pose_override_f3 = (
-                                f"COMPLETELY OVERRIDE the static standing pose and neutral expression from {ref_tag}: "
-                                f"re-pose the limbs, torso, hair/clothing, and facial expression dynamically to clearly show the action "
-                                f"(do NOT copy the stiff neutral standing pose from {ref_tag}). "
-                            )
-                        elif pv["is_sitting"]:
-                            pose_override_f3 = (
-                                f"COMPLETELY OVERRIDE the standing pose from {ref_tag}: "
-                                f"re-pose the subject naturally seated with bent knees and realistic 3D contact. "
-                            )
-                        else:
-                            pose_override_f3 = ""
-
                         clauses.append(
-                            f"Place one single full subject from {ref_tag} {h_pos_phrase} in {primary_tag} "
-                            f"(spanning roughly {w_pct}% wide x {h_pct}% tall, y:{ry1_p}%-{ry2_p}%): {tr_p.rstrip('. ')}{front_rot_f3}. "
-                            f"{pose_override_f3}"
-                            f"Remove any plain studio background from {ref_tag} and preserve the {attrs} from {ref_tag} "
-                            f"(never turning a non-human object/animal into a human). "
-                            f"{relight_clause} Keep the surrounding background of {primary_tag} unchanged."
+                            f"Place the exact subject from {ref_tag} in the center of {primary_tag}: {tr_p}. "
+                            f"Keep the {attrs} from {ref_tag} (never turning a non-human object/animal into a human) "
+                            f"while following the requested pose and orientation naturally with realistic 3D scene occlusion and contact shadows. {relight_clause}"
                         )
                     else:
                         clauses.append(

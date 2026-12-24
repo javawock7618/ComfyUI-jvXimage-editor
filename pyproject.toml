@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-jvximage-editor"
-description = "A nearly promptless multi-model studio image editor for ComfyUI supporting MiniMax-H3-Image, Qwen-Image-2.1, FLUX 3 Image Klein, and Ideogram 4.6 dev with modular backend nodes, strict-fit BBox layout editing, BBox scene harmonization, Face Detailer with animal/non-human guard, 2-step VL 3D Camera Angle (Beta), zero pixel-shift alignment, Camera RAW, and OS font typography."
-version = "0.1.2"
+description = "A nearly promptless multi-model studio image editor for ComfyUI supporting MiniMax-H3-Image, Qwen-Image-2.1, Qwen-Image-Edit-2511 (with 360° Multiple-Angles LoRA), FLUX 3 Image Klein, and Ideogram 4.6 dev with modular backend nodes, strict-fit BBox layout editing, 3D Camera Angle (Beta), zero pixel-shift alignment, Camera RAW, and OS font typography."
+version = "0.1.3"
 license = { file = "LICENSE" }
 dependencies = [
     "numpy",

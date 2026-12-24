@@ -16,6 +16,7 @@ from .backends import (
     Ideogram46Backend,
     ImageEditorBackend,
     MiniMaxH3ImageBackend,
+    QwenEdit2511Backend,
     QwenImage21Backend,
 )
 from .core.align import (
@@ -30,7 +31,6 @@ from .core.angle import (
 )
 from .core.color import apply_color_grade_pil, is_color_grade_active
 from .core.face_detailer import detect_faces_rgb, run_face_detailer
-from .core.harmonize import run_bbox_harmonize_pass
 from .core.canvas import (
     apply_direct_overlay_text_layers,
     apply_text_layers,
@@ -49,8 +49,8 @@ from .core.layout import (
     compute_cluster_crop_rect,
     compute_crop_work_dims,
     describe_crop_ambient_lighting,
+    detect_turnaround_sheet_info,
     expand_bbox_prompt,
-    extract_turnaround_front_panel_pil,
     extract_turnaround_rear_panel_pil,
     is_rear_view_prompt,
     is_tryon_bbox,
@@ -63,11 +63,15 @@ from .core.layout import (
 )
 from .core.routes import register_routes
 from .core.utils import (
+    LORA_AUTO_CHOICE,
     MAGIC_PROMPT_LORA_AUTO_CHOICE,
     MAX_CANVAS_DIM,
+    MULTI_ANGLE_LORA_AUTO_CHOICE,
     contains_non_ascii,
     emit_editor_status,
     get_magic_prompt_lora_choices,
+    get_multi_angle_lora_choices,
+    get_outpaint_lora_choices,
     load_pil_rgba,
     normalize_multiple,
     pil_to_tensor,
@@ -88,6 +92,10 @@ class jvX_Backend_QwenImage21:
                 "clip": ("CLIP",),
                 "vae": ("VAE",),
             },
+            "optional": {
+                "outpaint_lora": (get_outpaint_lora_choices(), {"default": LORA_AUTO_CHOICE}),
+                "outpaint_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+            },
         }
 
     RETURN_TYPES = ("JVX_IMG_BACKEND",)
@@ -100,12 +108,55 @@ class jvX_Backend_QwenImage21:
         model,
         clip,
         vae,
+        outpaint_lora=LORA_AUTO_CHOICE,
+        outpaint_lora_strength=1.0,
     ):
         return (
             QwenImage21Backend(
                 model=model,
                 clip=clip,
                 vae=vae,
+                outpaint_lora=outpaint_lora,
+                outpaint_lora_strength=float(outpaint_lora_strength),
+            ),
+        )
+
+
+class jvX_Backend_QwenEdit2511:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+            },
+            "optional": {
+                "multi_angle_lora": (get_multi_angle_lora_choices(), {"default": MULTI_ANGLE_LORA_AUTO_CHOICE}),
+                "multi_angle_lora_strength": ("FLOAT", {"default": 0.9, "min": 0.0, "max": 2.0, "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = ("JVX_IMG_BACKEND",)
+    RETURN_NAMES = ("backend",)
+    FUNCTION = "create_backend"
+    CATEGORY = "jvX / jvXimage-editor / Backends"
+
+    def create_backend(
+        self,
+        model,
+        clip,
+        vae,
+        multi_angle_lora=MULTI_ANGLE_LORA_AUTO_CHOICE,
+        multi_angle_lora_strength=0.9,
+    ):
+        return (
+            QwenEdit2511Backend(
+                model=model,
+                clip=clip,
+                vae=vae,
+                multi_angle_lora=multi_angle_lora,
+                multi_angle_lora_strength=float(multi_angle_lora_strength),
             ),
         )
 
@@ -120,7 +171,6 @@ class jvX_Backend_MiniMaxH3:
                 "vae": ("VAE",),
             },
             "optional": {
-                "vl_clip": ("CLIP",),
                 "use_latent_noise_mask": ("BOOLEAN", {"default": False}),
             },
         }
@@ -135,7 +185,6 @@ class jvX_Backend_MiniMaxH3:
         model,
         clip,
         vae,
-        vl_clip=None,
         use_latent_noise_mask=False,
     ):
         return (
@@ -144,7 +193,6 @@ class jvX_Backend_MiniMaxH3:
                 clip=clip,
                 vae=vae,
                 use_latent_noise_mask=bool(use_latent_noise_mask),
-                vl_clip=vl_clip,
             ),
         )
 
@@ -160,6 +208,8 @@ class jvX_Backend_Flux3Klein:
             },
             "optional": {
                 "guidance": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1}),
+                "outpaint_lora": (get_outpaint_lora_choices(), {"default": LORA_AUTO_CHOICE}),
+                "outpaint_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
             },
         }
 
@@ -174,6 +224,8 @@ class jvX_Backend_Flux3Klein:
         clip,
         vae,
         guidance=0.0,
+        outpaint_lora=LORA_AUTO_CHOICE,
+        outpaint_lora_strength=1.0,
     ):
         return (
             Flux3KleinBackend(
@@ -181,6 +233,8 @@ class jvX_Backend_Flux3Klein:
                 clip=clip,
                 vae=vae,
                 guidance=float(guidance),
+                outpaint_lora=outpaint_lora,
+                outpaint_lora_strength=float(outpaint_lora_strength),
             ),
         )
 
@@ -314,24 +368,20 @@ class jvX_Image_Editor:
         vis_bboxes_pre = [b for b in bboxes if b.get("visible", True)]
         deferred_ai_text_layers = []
         deferred_ai_text_boxes = []
-        auto_text_erase_bboxes = []
-        if backend is not None and has_base_canvas_content:
-            for l_idx, l in enumerate(layers):
+        if backend is not None and has_base_canvas_content and vis_bboxes_pre:
+            for l in layers:
                 if not l.get("visible", True) or l.get("type") != "text":
+                    continue
+                if str(l.get("renderMode") or "ai_blend") != "ai_blend":
                     continue
                 if not str(l.get("text") or "").strip():
                     continue
-                t_mode = str(l.get("renderMode") or "ai_blend").strip().lower()
-                t_action = str(l.get("action") or "add").strip().lower()
                 tbox = compute_text_layer_norm_bbox(l, pre_cw, pre_ch)
                 if tbox is None:
                     continue
                 tx, ty, tw, th = tbox
-                t_area = max(1e-6, tw * th)
                 l_rank = stack_rank.get(str(l.get("id") or ""), 10**6)
-
-                overlaps_manual_bbox = False
-                covered_by_manual_destructive = False
+                should_defer = False
                 for bb in vis_bboxes_pre:
                     bx = float(bb.get("x", 0.0))
                     by = float(bb.get("y", 0.0))
@@ -343,55 +393,19 @@ class jvX_Image_Editor:
                         continue
                     act = str(bb.get("action") or "edit").strip().lower()
                     b_rank = stack_rank.get(str(bb.get("id") or ""), 10**6)
-                    if act in ("remove", "delete", "del", "replace"):
-                        overlaps_manual_bbox = True
-                        if (ix * iy) / t_area >= 0.45:
-                            covered_by_manual_destructive = True
-                    elif l_rank < b_rank:
-                        overlaps_manual_bbox = True
-
-                # Standalone Text Layer "Edit" mode: auto-synthesize a Remove BBox under the text
-                # (unless a manual Remove/Replace BBox already covers it) so Stage 1 cleanly erases
-                # underlying text without requiring the user to draw a separate BBox!
-                if t_action == "edit":
-                    if not covered_by_manual_destructive:
-                        pad_x = max(0.015, min(0.045, tw * 0.14))
-                        pad_y = max(0.012, min(0.035, th * 0.22))
-                        ex1 = max(0.0, tx - pad_x)
-                        ey1 = max(0.0, ty - pad_y)
-                        ex2 = min(1.0, tx + tw + pad_x)
-                        ey2 = min(1.0, ty + th + pad_y)
-                        auto_text_erase_bboxes.append({
-                            "id": f"__auto_text_erase_{l.get('id') or l_idx}",
-                            "x": ex1,
-                            "y": ey1,
-                            "w": max(0.02, ex2 - ex1),
-                            "h": max(0.02, ey2 - ey1),
-                            "action": "remove",
-                            "prompt": "text, lettering, and typography",
-                            "visible": True,
-                            "_auto_text_erase": True,
-                        })
-                    if t_mode == "ai_blend":
-                        deferred_ai_text_layers.append(l)
-                        deferred_ai_text_boxes.append(tbox)
-                elif t_mode == "ai_blend" and overlaps_manual_bbox:
+                    if act in ("remove", "delete", "del", "replace") or l_rank < b_rank:
+                        should_defer = True
+                        break
+                if should_defer:
                     deferred_ai_text_layers.append(l)
                     deferred_ai_text_boxes.append(tbox)
-
-        if auto_text_erase_bboxes:
-            bboxes.extend(auto_text_erase_bboxes)
-            print(
-                f"[ComfyUI-jvXimage-editor] Standalone Text Edit: synthesized {len(auto_text_erase_bboxes)} "
-                f"auto text-erase region(s) for Stage 1."
-            )
 
         deferred_ai_text_ids = {l.get("id") for l in deferred_ai_text_layers if l.get("id")}
         stage1_layers = [l for l in layers if l.get("id") not in deferred_ai_text_ids]
         if deferred_ai_text_layers:
             print(
                 f"[ComfyUI-jvXimage-editor] Deferring {len(deferred_ai_text_layers)} AI-Blend Text layer(s) "
-                f"to Stage 2 so Stage 1 cleanly erases original underlying text/content first."
+                f"to Stage 2 so overlapping BBox Remove/Replace edits only erase the original underlying content."
             )
 
         composite_pil, annotated_pil, mask_np, has_mask, cw, ch, has_canvas_content = compose_editor_canvas(
@@ -480,11 +494,9 @@ class jvX_Image_Editor:
 
         bbox_ref_tags = {}
         bbox_ref_tensors = {}
-        fd_bbox_ref_tensors = {}
         bbox_ref_pils = {}
         ref_variant_to_tag = {}
         ref_variant_to_tensor = {}
-        ref_variant_to_fd_tensor = {}
         ref_variant_to_pil = {}
         for idx, bb in enumerate(bboxes):
             if not bb.get("visible", True):
@@ -497,48 +509,34 @@ class jvX_Image_Editor:
                 continue
             bb_key = bb.get("id") or f"idx_{idx}"
             want_rear = is_rear_view_prompt(bb.get("prompt") or "", translate_to_en=translate_to_en)
-            want_front_iso = (not want_rear) and (caps is not None and caps.backend_id == "flux3_klein")
-            variant_key = f"{ref_rel}|rear" if want_rear else (f"{ref_rel}|f3front" if want_front_iso else ref_rel)
+            variant_key = f"{ref_rel}|rear" if want_rear else ref_rel
             if variant_key in ref_variant_to_tag:
                 bbox_ref_tags[bb_key] = ref_variant_to_tag[variant_key]
                 bbox_ref_tensors[bb_key] = ref_variant_to_tensor[variant_key]
-                fd_bbox_ref_tensors[bb_key] = ref_variant_to_fd_tensor[variant_key]
                 bbox_ref_pils[bb_key] = ref_variant_to_pil[variant_key]
                 continue
             full_ref = resolve_stored_path(ref_rel)
             if not full_ref:
                 continue
             try:
-                raw_ref_pil = load_pil_rgba(full_ref, 0.0)
-                fd_ref_tensor = pil_to_tensor(raw_ref_pil)
-                ref_pil = raw_ref_pil
+                ref_pil = load_pil_rgba(full_ref, 0.0)
                 if want_rear:
-                    isolated_pil = extract_turnaround_rear_panel_pil(raw_ref_pil)
-                    if isolated_pil is not raw_ref_pil:
+                    isolated_pil = extract_turnaround_rear_panel_pil(ref_pil)
+                    if isolated_pil is not ref_pil:
                         print(
                             f"[ComfyUI-jvXimage-editor] Auto-isolated rear turnaround panel for BBox #{idx + 1} "
-                            f"({raw_ref_pil.size[0]}x{raw_ref_pil.size[1]} -> {isolated_pil.size[0]}x{isolated_pil.size[1]})"
+                            f"({ref_pil.size[0]}x{ref_pil.size[1]} -> {isolated_pil.size[0]}x{isolated_pil.size[1]})"
                         )
                         ref_pil = isolated_pil
                     else:
                         print(
                             f"[ComfyUI-jvXimage-editor] Rear turnaround check BBox #{idx + 1}: "
-                            f"kept full ref ({raw_ref_pil.size[0]}x{raw_ref_pil.size[1]}, mode={raw_ref_pil.mode})"
+                            f"kept full ref ({ref_pil.size[0]}x{ref_pil.size[1]}, mode={ref_pil.mode})"
                         )
-                elif want_front_iso:
-                    isolated_front = extract_turnaround_front_panel_pil(raw_ref_pil)
-                    if isolated_front is not raw_ref_pil:
-                        print(
-                            f"[ComfyUI-jvXimage-editor] Auto-isolated front turnaround panel for FLUX 3 BBox #{idx + 1} "
-                            f"({raw_ref_pil.size[0]}x{raw_ref_pil.size[1]} -> {isolated_front.size[0]}x{isolated_front.size[1]})"
-                        )
-                        ref_pil = isolated_front
                 ref_tensor = pil_to_tensor(ref_pil)
                 bbox_ref_tensors[bb_key] = ref_tensor
-                fd_bbox_ref_tensors[bb_key] = fd_ref_tensor
                 bbox_ref_pils[bb_key] = ref_pil
                 ref_variant_to_tensor[variant_key] = ref_tensor
-                ref_variant_to_fd_tensor[variant_key] = fd_ref_tensor
                 ref_variant_to_pil[variant_key] = ref_pil
                 if len(extra_ref_tensors) < max_extra:
                     extra_ref_tensors.append(ref_tensor)
@@ -549,14 +547,43 @@ class jvX_Image_Editor:
             except Exception as e:
                 print(f"[ComfyUI-jvXimage-editor] Failed to load BBox ref image {full_ref}: {e}")
 
+        # Detect multi-panel character turnaround sheet (e.g. [Front | Side | Back] or [Close-up | Front | Side | Back])
+        turnaround_info = {"is_turnaround": False, "panel_count": 0, "has_closeup": False, "panels": []}
+        if (not is_t2i) and bbox_ref_pils:
+            try:
+                turnaround_info = detect_turnaround_sheet_info(composite_pil)
+                if turnaround_info.get("is_turnaround"):
+                    print(
+                        f"[ComfyUI-jvXimage-editor] Detected {turnaround_info['panel_count']}-panel character turnaround sheet "
+                        f"(has_closeup={turnaround_info['has_closeup']})"
+                    )
+            except Exception:
+                turnaround_info = {"is_turnaround": False, "panel_count": 0, "has_closeup": False, "panels": []}
+
         # Promptless Virtual Try-On auto-detection for Replace + Ref:
         # When `action == "replace"` has a Ref image on an Edit canvas, check if the target BBox
         # covers (or sits directly below) a person's face in composite_pil while the Ref image has NO face
-        # (standalone garment / flat-lay outfit). If so, mark transient `_tryon=True` so all backends
-        # preserve the person's face/identity/pose and replace ONLY their clothing.
+        # (standalone garment / flat-lay outfit). On turnaround sheets, also propagate `_tryon=True` to
+        # rear/side-view BBoxes sharing a face-less garment Ref even when no face is visible in that panel.
         if (not is_t2i) and bbox_ref_pils:
             canvas_faces = None
             ref_has_face_cache = {}
+            is_ta_canvas = bool(turnaround_info.get("is_turnaround"))
+
+            def _ref_has_face(r_key_in, r_pil_in):
+                if r_key_in not in ref_has_face_cache:
+                    try:
+                        if r_pil_in.mode == "RGBA":
+                            wb = Image.new("RGBA", r_pil_in.size, (255, 255, 255, 255))
+                            r_rgb = np.asarray(Image.alpha_composite(wb, r_pil_in).convert("RGB"), dtype=np.uint8)
+                        else:
+                            r_rgb = np.asarray(r_pil_in.convert("RGB"), dtype=np.uint8)
+                        r_faces, _ = detect_faces_rgb(r_rgb, conf_thr=0.35)
+                        ref_has_face_cache[r_key_in] = len(r_faces) > 0
+                    except Exception:
+                        ref_has_face_cache[r_key_in] = False
+                return ref_has_face_cache[r_key_in]
+
             for idx, bb in enumerate(bboxes):
                 if not bb.get("visible", True):
                     continue
@@ -588,25 +615,18 @@ class jvX_Image_Editor:
                     if (bx1 - bw_px * 0.15) <= fcx <= (bx2 + bw_px * 0.15) and (by1 - bh_px * 0.40) <= fcy <= by2:
                         target_is_person = True
                         break
-                if not target_is_person:
-                    continue
                 r_key = str(bb.get("refPath") or bb_key)
-                if r_key not in ref_has_face_cache:
-                    try:
-                        if r_pil.mode == "RGBA":
-                            wb = Image.new("RGBA", r_pil.size, (255, 255, 255, 255))
-                            r_rgb = np.asarray(Image.alpha_composite(wb, r_pil).convert("RGB"), dtype=np.uint8)
-                        else:
-                            r_rgb = np.asarray(r_pil.convert("RGB"), dtype=np.uint8)
-                        r_faces, _ = detect_faces_rgb(r_rgb, conf_thr=0.35)
-                        ref_has_face_cache[r_key] = len(r_faces) > 0
-                    except Exception:
-                        ref_has_face_cache[r_key] = False
-                if not ref_has_face_cache[r_key]:
+                if target_is_person and (not _ref_has_face(r_key, r_pil)):
                     bb["_tryon"] = True
                     print(
                         f"[ComfyUI-jvXimage-editor] Auto-detected Virtual Try-On for BBox #{idx + 1} "
                         f"(person detected in canvas, standalone garment/item in Ref)"
+                    )
+                elif is_ta_canvas and canvas_faces and (not _ref_has_face(r_key, r_pil)):
+                    bb["_tryon"] = True
+                    print(
+                        f"[ComfyUI-jvXimage-editor] Auto-detected Turnaround Virtual Try-On for BBox #{idx + 1} "
+                        f"(turnaround sheet with person detected + standalone garment in Ref)"
                     )
 
         has_global_edit_prompt = bool(
@@ -635,17 +655,32 @@ class jvX_Image_Editor:
         )
         vis_bbs_list = [(i, b) for i, b in enumerate(bboxes) if b.get("visible", True)]
         is_single_main_tryon = False
-        if (not is_t2i) and (not has_ai_blend_text) and len(vis_bbs_list) == 1:
-            _t_idx, _t_bb = vis_bbs_list[0]
-            _t_key = _t_bb.get("id") or f"idx_{_t_idx}"
-            _t_area = float(_t_bb.get("w", 0.0)) * float(_t_bb.get("h", 0.0))
-            _t_h = float(_t_bb.get("h", 0.0))
-            if (
-                bool(bbox_ref_tags.get(_t_key))
-                and is_tryon_bbox(_t_bb, translate_to_en=translate_to_en)
-                and (_t_area >= 0.22 or _t_h >= 0.55)
-            ):
-                is_single_main_tryon = True
+        if (not is_t2i) and (not has_ai_blend_text) and vis_bbs_list:
+            if len(vis_bbs_list) == 1:
+                _t_idx, _t_bb = vis_bbs_list[0]
+                _t_key = _t_bb.get("id") or f"idx_{_t_idx}"
+                _t_area = float(_t_bb.get("w", 0.0)) * float(_t_bb.get("h", 0.0))
+                _t_h = float(_t_bb.get("h", 0.0))
+                if (
+                    bool(bbox_ref_tags.get(_t_key))
+                    and is_tryon_bbox(_t_bb, translate_to_en=translate_to_en)
+                    and (_t_area >= 0.22 or _t_h >= 0.55)
+                ):
+                    is_single_main_tryon = True
+            elif turnaround_info.get("is_turnaround"):
+                # Multi-panel turnaround sheet with 2+ Try-On BBoxes sharing the exact same garment Ref:
+                # unify into a single clean full-frame turnaround Try-On pass for 100% cross-view consistency.
+                _ta_refs = {bbox_ref_tags.get(b.get("id") or f"idx_{i}", "") for i, b in vis_bbs_list}
+                if (
+                    len(_ta_refs) == 1
+                    and "" not in _ta_refs
+                    and all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_list)
+                ):
+                    is_single_main_tryon = True
+                    print(
+                        f"[ComfyUI-jvXimage-editor] Unified {len(vis_bbs_list)} turnaround Try-On BBoxes into "
+                        f"1-pass full-sheet Virtual Try-On for cross-panel outfit consistency."
+                    )
 
         raw_bbox_exec = str(prompt_cfg.get("bboxExecMode") or "auto").lower().strip()
         if raw_bbox_exec == "single":
@@ -657,30 +692,17 @@ class jvX_Image_Editor:
             use_crop_edit_for_bboxes = False
         else:
             # Auto:
-            # - Native JSON BBox backends (FLUX 3 Image Klein) switch to isolated Per-BBox Crop whenever
-            #   any visible BBox carries an attached Ref image or Remove/Replace action (prevents multi-ReferenceLatent
-            #   cross-talk where one character hijacks all boxes), while keeping 1-pass JSON BBox for text-only additions.
-            # - Non-JSON backends (Qwen-Image-2.1 Regional Conditioning) separate Global Prompt + BBoxes
-            #   into Stage 1 (Global Edit) -> Stage 2 (Per-BBox Crop).
-            has_ref_or_destructive_bbox = any(
-                bb.get("visible", True)
-                and (
-                    bool(bbox_ref_tags.get(bb.get("id") or f"idx_{idx}"))
-                    or str(bb.get("action") or "edit").strip().lower() in ("remove", "delete", "del", "replace")
-                )
-                for idx, bb in enumerate(bboxes)
-            )
-            has_auto_text_erase = any(bool(bb.get("_auto_text_erase")) for bb in bboxes)
-            use_crop_edit_for_bboxes = (
-                bool(caps.use_crop_edit_for_bboxes)
-                or ((not is_t2i) and has_auto_text_erase)
-                or ((not is_t2i) and bool(caps.use_json_bbox_prompt) and has_ref_or_destructive_bbox)
-                or (
-                    (not is_t2i)
-                    and has_global_edit_prompt
-                    and has_visible_bbox_prompt
-                    and (not bool(caps.use_json_bbox_prompt))
-                )
+            # - Native JSON BBox backends (use_json_bbox_prompt=True, e.g. FLUX 3 Image Klein)
+            #   stay in 1-pass Single-Pass mode even with Global Prompt + BBoxes so global
+            #   lighting stays unified across the frame with zero rectangular crop seams.
+            # - Non-JSON backends (e.g. Qwen-Image-2.1 Regional Conditioning) separate
+            #   Global Prompt + BBoxes into Stage 1 (Global Edit) -> Stage 2 (Per-BBox Crop)
+            #   to avoid ConditioningCombine conflicts between daytime BBoxes and global edits.
+            use_crop_edit_for_bboxes = bool(caps.use_crop_edit_for_bboxes) or (
+                (not is_t2i)
+                and has_global_edit_prompt
+                and has_visible_bbox_prompt
+                and (not bool(caps.use_json_bbox_prompt))
             )
 
         if is_single_main_tryon:
@@ -702,6 +724,7 @@ class jvX_Image_Editor:
             is_t2i=is_t2i,
             primary_tag=primary_tag,
             use_json_bbox=bool(caps.use_json_bbox_prompt),
+            turnaround_info=turnaround_info,
         )
         if is_t2i:
             image_list = list(extra_ref_tensors)
@@ -835,7 +858,6 @@ class jvX_Image_Editor:
         step1_bbox_fname = ""
 
         out_w, out_h = target_w, target_h
-        harm_base_pil = composite_pil
 
         if use_two_stage_t2i:
             # -------------------------------------------------------------
@@ -1057,10 +1079,8 @@ class jvX_Image_Editor:
                             g_prompt_en
                             if (primary_tag.lower() in g_prompt_en.lower())
                             else (
-                                f"Edit {primary_tag}: {g_base_clean}. "
-                                f"Preserve {primary_tag}'s overall composition and camera perspective, while transforming the entire environment—"
-                                f"including foreground ground, structures, foliage, and left/right edges—across the full frame "
-                                f"and replacing the original daylight and shadows under one unified ambient light."
+                                f"Edit {primary_tag} while keeping the original background layout, structures, and camera perspective of {primary_tag} intact: "
+                                f"{g_base_clean}."
                             )
                         )
                     elif caps.supports_image_tags and (primary_tag not in g_prompt):
@@ -1100,10 +1120,9 @@ class jvX_Image_Editor:
                     base_pil = composite_pil.resize((target_w, target_h), Image.Resampling.LANCZOS).convert("RGB")
                     out_w, out_h = target_w, target_h
 
-                harm_base_pil = base_pil
                 working_rgb = np.asarray(base_pil.convert("RGB"), dtype=np.uint8).copy()
                 prev_core_mask = None
-                draw_boxes_in_crop = (raw_guide_mode == "annotated")
+                draw_boxes_in_crop = (guide_mode == "annotated")
                 stage_offset = 1 if has_global_pass else 0
 
                 for c_idx, cl in enumerate(clusters):
@@ -1158,7 +1177,6 @@ class jvX_Image_Editor:
                             precleared_remove=use_preclear,
                             scene_context=g_prompt_en,
                             ambient_lighting=crop_ambient_cue,
-                            backend_id=caps.backend_id,
                         )
                         if not c_prompt:
                             return None, "", 0
@@ -1239,10 +1257,8 @@ class jvX_Image_Editor:
                                 if gen_retry is not None:
                                     gen_resized, cluster_prompt, n_c_refs = gen_retry, p_retry, n_r_refs
 
-                    exp_reg = getattr(backend, "last_expanded_prompt", "") or ""
-                    reg_body = f"{cluster_prompt}\n\n[MagicPrompt JSON]\n{exp_reg}" if exp_reg else cluster_prompt
                     stage_log.append(
-                        f"[Region {c_idx + 1} ({crop_w}x{crop_h} -> {work_cw}x{work_ch}, refs={n_c_refs})]\n{reg_body}"
+                        f"[Region {c_idx + 1} ({crop_w}x{crop_h} -> {work_cw}x{work_ch}, refs={n_c_refs})]\n{cluster_prompt}"
                     )
                     working_rgb, prev_core_mask = stitch_cluster_crop_onto_canvas(
                         working_rgb_u8=working_rgb,
@@ -1373,9 +1389,107 @@ class jvX_Image_Editor:
                 after_pil = align_global_edit_pixel_shift(
                     orig_pil=composite_pil,
                     gen_pil=after_pil,
-                    translation_only=is_draft,
+                    translation_only=(is_draft or is_single_main_tryon),
                 )
                 final_decoded = pil_to_tensor(after_pil)
+
+        # -----------------------------------------------------------------
+        # Stage 2: Deferred AI-Blend Text Pass (runs AFTER BBox Remove/Replace
+        # so the new Text Layer is blended cleanly onto the erased surface!)
+        # -----------------------------------------------------------------
+        if deferred_ai_text_layers and ("after_pil" in locals()) and (after_pil is not None):
+            emit_editor_status(
+                unique_id,
+                f"[{caps.display_name}] Stage 2: AI Blend Text",
+                1,
+                2,
+                "sampling",
+            )
+            cur_w, cur_h = after_pil.size
+            text_comp_pil = apply_text_layers(after_pil, deferred_ai_text_layers, cw, ch)
+            ux1 = max(0.0, min(b[0] for b in deferred_ai_text_boxes) - 0.02)
+            uy1 = max(0.0, min(b[1] for b in deferred_ai_text_boxes) - 0.02)
+            ux2 = min(1.0, max(b[0] + b[2] for b in deferred_ai_text_boxes) + 0.02)
+            uy2 = min(1.0, max(b[1] + b[3] for b in deferred_ai_text_boxes) + 0.02)
+            txt_bb = {
+                "x": ux1,
+                "y": uy1,
+                "w": max(0.02, ux2 - ux1),
+                "h": max(0.02, uy2 - uy1),
+                "action": "edit",
+                "visible": True,
+            }
+            txt_cl = {
+                "items": [{"bb": txt_bb}],
+                "ux1": ux1,
+                "uy1": uy1,
+                "ux2": ux2,
+                "uy2": uy2,
+                "union_area": max(1e-6, (ux2 - ux1) * (uy2 - uy1)),
+            }
+            _, _, _, _, t_cx1, t_cy1, t_cx2, t_cy2 = compute_cluster_crop_rect(txt_cl, cur_w, cur_h, is_remove=False)
+            t_crop_w = max(2, t_cx2 - t_cx1)
+            t_crop_h = max(2, t_cy2 - t_cy1)
+            t_work_w, t_work_h = compute_crop_work_dims(
+                t_crop_w,
+                t_crop_h,
+                is_draft=is_draft,
+                enc_resolution=enc_resolution,
+                multiple=max(16, caps.default_multiple),
+                min_long_override=caps.min_crop_long,
+            )
+            quoted_txts = ", ".join(
+                f'"{str(l.get("text") or "").strip().replace(chr(34), chr(92) + chr(34))}"'
+                for l in deferred_ai_text_layers
+                if str(l.get("text") or "").strip()
+            )
+            txt_blend_prompt = (
+                f"Naturally blend and integrate the text {quoted_txts} already placed in {primary_tag} "
+                f"onto the underlying surface so it looks authentically written or printed on that surface. "
+                f"Strictly preserve every exact character, glyph shape, font style, color, position, rotation, and size shown in {primary_tag}, "
+                f"while harmonizing subtle surface lighting, texture, and shading. Keep all surrounding areas unchanged."
+            )
+            comp_rgb_s2 = np.asarray(text_comp_pil.convert("RGB"), dtype=np.uint8)
+            t_crop_pil, t_pad_box = prepare_isotropic_crop_pil(comp_rgb_s2[t_cy1:t_cy2, t_cx1:t_cx2], t_work_w, t_work_h)
+            t_enc_res = max(t_work_w, t_work_h)
+            t_pos, t_neg, t_lat = backend.encode(
+                prompt=txt_blend_prompt,
+                negative_prompt=negative_prompt,
+                target_w=t_work_w,
+                target_h=t_work_h,
+                enc_resolution=t_enc_res,
+                image_list=[pil_to_tensor(t_crop_pil)],
+            )
+            _, t_gen_pil, _, _ = backend.sample_and_decode(
+                positive=t_pos,
+                negative=t_neg,
+                latent=t_lat,
+                target_w=t_work_w,
+                target_h=t_work_h,
+                enc_resolution=t_enc_res,
+                seed=(used_seed + 777) & 0xFFFFFFFFFFFFFFFF,
+                steps=steps,
+                cfg=cfg,
+                sampler_name=sampler_name,
+                scheduler=scheduler,
+                denoise=1.0,
+                preview_mode=preview_mode_str,
+            )
+            t_gen_u8 = unpad_isotropic_crop_to_u8(t_gen_pil, t_pad_box, t_crop_w, t_crop_h, t_work_w, t_work_h)
+            base_s1_rgb = np.asarray(after_pil.convert("RGB"), dtype=np.uint8)
+            stitched_s2, _ = stitch_cluster_crop_onto_canvas(
+                working_rgb_u8=base_s1_rgb,
+                gen_crop_rgb_u8=t_gen_u8,
+                cluster_items=txt_cl["items"],
+                cx1=t_cx1,
+                cy1=t_cy1,
+                cx2=t_cx2,
+                cy2=t_cy2,
+                feather_px=feather_px,
+            )
+            after_pil = Image.fromarray(stitched_s2, mode="RGB")
+            final_decoded = pil_to_tensor(after_pil)
+            out_prompt = f"{out_prompt}\n\n[Stage 2 - AI Blend Text ({t_crop_w}x{t_crop_h} -> {t_work_w}x{t_work_h})]\n{txt_blend_prompt}".strip()
 
         face_detailer_cfg = state.get("faceDetailer") or {"mode": "auto"}
         global_text_for_fd = (
@@ -1383,138 +1497,6 @@ class jvX_Image_Editor:
             if (prompt_in is not None and str(prompt_in).strip())
             else global_prompt.strip()
         )
-        harmonize_mode = str(prompt_cfg.get("harmonizeMode") or "auto").lower().strip()
-        if (
-            (not is_t2i)
-            and has_visible_bbox_prompt
-            and (not is_single_main_tryon)
-            and ("after_pil" in locals())
-            and (after_pil is not None)
-            and harmonize_mode != "off"
-        ):
-            after_pil, harm_log = run_bbox_harmonize_pass(
-                after_pil=after_pil,
-                orig_composite_pil=harm_base_pil,
-                backend=backend,
-                bboxes=bboxes,
-                harmonize_mode=harmonize_mode,
-                negative_prompt=negative_prompt,
-                seed=used_seed,
-                steps=steps,
-                cfg=cfg,
-                sampler_name=sampler_name,
-                scheduler=scheduler,
-                preview_mode=preview_mode_str,
-                global_prompt_text=global_text_for_fd,
-                unique_id=unique_id,
-                is_draft=is_draft,
-            )
-            if harm_log:
-                final_decoded = pil_to_tensor(after_pil)
-                out_prompt = f"{out_prompt}\n\n{harm_log}".strip()
-
-
-        # -----------------------------------------------------------------
-        # Stage 2: Deferred AI-Blend Text Pass (runs AFTER BBox Remove/Replace
-        # so the new Text Layer is blended cleanly onto the erased surface!)
-        # -----------------------------------------------------------------
-        if deferred_ai_text_layers and ("after_pil" in locals()) and (after_pil is not None):
-            cur_w, cur_h = after_pil.size
-            text_fg_items = []
-            for tl, tbox in zip(deferred_ai_text_layers, deferred_ai_text_boxes):
-                tx1 = max(0.0, tbox[0] - 0.02)
-                ty1 = max(0.0, tbox[1] - 0.02)
-                tx2 = min(1.0, tbox[0] + tbox[2] + 0.02)
-                ty2 = min(1.0, tbox[1] + tbox[3] + 0.02)
-                t_bb = {
-                    "x": tx1,
-                    "y": ty1,
-                    "w": max(0.02, tx2 - tx1),
-                    "h": max(0.02, ty2 - ty1),
-                    "action": "edit",
-                    "visible": True,
-                }
-                text_fg_items.append({
-                    "bb": t_bb,
-                    "area": max(1e-6, (tx2 - tx1) * (ty2 - ty1)),
-                    "layer": tl,
-                })
-            text_clusters = cluster_foreground_bboxes(text_fg_items, min_overlap=0.05)
-            working_s2_rgb = np.asarray(after_pil.convert("RGB"), dtype=np.uint8)
-            s2_logs = []
-            for tc_idx, txt_cl in enumerate(text_clusters):
-                emit_editor_status(
-                    unique_id,
-                    f"[{caps.display_name}] Stage 2: AI Blend Text {tc_idx + 1}/{len(text_clusters)}",
-                    tc_idx + 1,
-                    len(text_clusters),
-                    "sampling",
-                )
-                cl_layers = [it["layer"] for it in txt_cl["items"]]
-                cl_comp_pil = apply_text_layers(Image.fromarray(working_s2_rgb, mode="RGB"), cl_layers, cw, ch)
-                _, _, _, _, t_cx1, t_cy1, t_cx2, t_cy2 = compute_cluster_crop_rect(txt_cl, cur_w, cur_h, is_remove=False)
-                t_crop_w = max(2, t_cx2 - t_cx1)
-                t_crop_h = max(2, t_cy2 - t_cy1)
-                t_work_w, t_work_h = compute_crop_work_dims(
-                    t_crop_w,
-                    t_crop_h,
-                    is_draft=is_draft,
-                    enc_resolution=enc_resolution,
-                    multiple=max(16, caps.default_multiple),
-                    min_long_override=caps.min_crop_long,
-                )
-                quoted_txts = ", ".join(
-                    f'"{str(l.get("text") or "").strip().replace(chr(34), chr(92) + chr(34))}"'
-                    for l in cl_layers
-                    if str(l.get("text") or "").strip()
-                )
-                txt_blend_prompt = (
-                    f"Naturally blend and integrate the text {quoted_txts} already placed in {primary_tag} "
-                    f"onto the underlying surface so it looks authentically written or printed on that surface. "
-                    f"Strictly preserve every exact character, glyph shape, font style, color, position, rotation, and size shown in {primary_tag}, "
-                    f"while harmonizing subtle surface lighting, texture, and shading. Keep all surrounding areas unchanged."
-                )
-                comp_rgb_s2 = np.asarray(cl_comp_pil.convert("RGB"), dtype=np.uint8)
-                t_crop_pil, t_pad_box = prepare_isotropic_crop_pil(comp_rgb_s2[t_cy1:t_cy2, t_cx1:t_cx2], t_work_w, t_work_h)
-                t_enc_res = max(t_work_w, t_work_h)
-                t_pos, t_neg, t_lat = backend.encode(
-                    prompt=txt_blend_prompt,
-                    negative_prompt=negative_prompt,
-                    target_w=t_work_w,
-                    target_h=t_work_h,
-                    enc_resolution=t_enc_res,
-                    image_list=[pil_to_tensor(t_crop_pil)],
-                )
-                _, t_gen_pil, _, _ = backend.sample_and_decode(
-                    positive=t_pos,
-                    negative=t_neg,
-                    latent=t_lat,
-                    target_w=t_work_w,
-                    target_h=t_work_h,
-                    enc_resolution=t_enc_res,
-                    seed=(used_seed + 777 + tc_idx * 17) & 0xFFFFFFFFFFFFFFFF,
-                    steps=steps,
-                    cfg=cfg,
-                    sampler_name=sampler_name,
-                    scheduler=scheduler,
-                    denoise=1.0,
-                    preview_mode=preview_mode_str,
-                )
-                t_gen_u8 = unpad_isotropic_crop_to_u8(t_gen_pil, t_pad_box, t_crop_w, t_crop_h, t_work_w, t_work_h)
-                working_s2_rgb, _ = stitch_cluster_crop_onto_canvas(
-                    working_rgb_u8=working_s2_rgb,
-                    gen_crop_rgb_u8=t_gen_u8,
-                    cluster_items=txt_cl["items"],
-                    cx1=t_cx1,
-                    cy1=t_cy1,
-                    cx2=t_cx2,
-                    cy2=t_cy2,
-                    feather_px=feather_px,
-                )
-                s2_logs.append(f"[Stage 2 - AI Blend Text #{tc_idx + 1} ({t_crop_w}x{t_crop_h} -> {t_work_w}x{t_work_h})]\n{txt_blend_prompt}")
-            after_pil = Image.fromarray(working_s2_rgb, mode="RGB")
-            final_decoded = pil_to_tensor(after_pil)
-            out_prompt = (out_prompt + "\n\n" + "\n\n".join(s2_logs)).strip()
 
         if not ma_active:
             after_pil, fd_log = run_face_detailer(
@@ -1522,7 +1504,7 @@ class jvX_Image_Editor:
                 backend=backend,
                 face_cfg=face_detailer_cfg,
                 bboxes=bboxes,
-                bbox_ref_tensors=fd_bbox_ref_tensors,
+                bbox_ref_tensors=bbox_ref_tensors,
                 negative_prompt=negative_prompt,
                 seed=used_seed,
                 steps=steps,
@@ -1554,7 +1536,6 @@ class jvX_Image_Editor:
             bbox_subjects_note = ""
             if has_visible_bbox_prompt:
                 angle_source_pil = after_pil
-                angle_source_cache_key = ""
                 step1_bbox_fname = save_temp_png(after_pil, prefix="step1_bbox")
                 pre_stage_header = f"[Step 1 - BBox Pre-Edit ({caps.display_name})]\n{out_prompt}\n\n"
                 subj_bits = []
@@ -1582,45 +1563,6 @@ class jvX_Image_Editor:
             else:
                 angle_source_pil = composite_pil
                 pre_stage_header = ""
-                bg_s = state.get("bgLayer") or {}
-                vis_l_sig = [
-                    (
-                        str(l.get("type") or "image"),
-                        str(l.get("path") or ""),
-                        str(l.get("text") or ""),
-                        round(float(l.get("x", 0.0)), 4),
-                        round(float(l.get("y", 0.0)), 4),
-                        round(float(l.get("scale", 1.0)), 4),
-                        round(float(l.get("rotation", 0.0)), 2),
-                        round(float(l.get("opacity", 1.0)), 3),
-                        str(l.get("blendMode") or "normal"),
-                        bool(l.get("flipX", False)),
-                        bool(l.get("flipY", False)),
-                    )
-                    for l in (state.get("layers") or [])
-                    if isinstance(l, dict)
-                    and l.get("visible", True)
-                    and (str(l.get("type") or "image") != "text" or str(l.get("renderMode") or "ai_blend") != "direct_overlay")
-                ]
-                bg_path_str = str(bg_s.get("path") or "").strip()
-                if bg_path_str or vis_l_sig:
-                    angle_source_cache_key = json.dumps(
-                        {
-                            "bg": [
-                                bg_path_str,
-                                bool(bg_s.get("visible", True)),
-                                bool(bg_s.get("flipX", False)),
-                                bool(bg_s.get("flipY", False)),
-                                round(float(bg_s.get("rotation", 0.0)), 2),
-                                str(bg_s.get("fitMode") or "contain"),
-                            ],
-                            "layers": vis_l_sig,
-                        },
-                        separators=(",", ":"),
-                        ensure_ascii=False,
-                    )
-                else:
-                    angle_source_cache_key = ""
 
             raw_bg_hint = str(ma_cfg.get("backgroundHint") or ma_cfg.get("sceneHint") or "").strip()
             bg_hint_en = (
@@ -1685,14 +1627,13 @@ class jvX_Image_Editor:
                     unique_id=unique_id,
                     shot_idx=s_idx,
                     total_shots=n_shots,
-                    source_cache_key=angle_source_cache_key,
                 )
                 s_pil, s_fd_log = run_face_detailer(
                     pil_img=s_pil,
                     backend=backend,
                     face_cfg=face_detailer_cfg,
                     bboxes=bboxes,
-                    bbox_ref_tensors=fd_bbox_ref_tensors,
+                    bbox_ref_tensors=bbox_ref_tensors,
                     negative_prompt=negative_prompt,
                     seed=shot_seed,
                     steps=steps,
@@ -1732,9 +1673,8 @@ class jvX_Image_Editor:
             after_fname = shots_ui_payload[0]["after"]
 
 
-        preview_bboxes = [bb for bb in (bboxes or []) if bb.get("visible", True) and not bb.get("_auto_text_erase")]
-        if preview_bboxes:
-            before_pil = render_layout_preview_pil(pre_grade_before_pil, preview_bboxes, out_w, out_h)
+        if any(bb.get("visible", True) for bb in (bboxes or [])):
+            before_pil = render_layout_preview_pil(pre_grade_before_pil, bboxes, out_w, out_h)
         else:
             before_pil = pre_grade_before_pil.resize((out_w, out_h), Image.Resampling.LANCZOS)
         before_fname = save_temp_png(before_pil, prefix="before")
@@ -1779,6 +1719,7 @@ register_routes()
 NODE_CLASS_MAPPINGS = {
     "jvX_Image_Editor": jvX_Image_Editor,
     "jvX_Backend_QwenImage21": jvX_Backend_QwenImage21,
+    "jvX_Backend_QwenEdit2511": jvX_Backend_QwenEdit2511,
     "jvX_Backend_MiniMaxH3": jvX_Backend_MiniMaxH3,
     "jvX_Backend_Flux3Klein": jvX_Backend_Flux3Klein,
     "jvX_Backend_Ideogram46": jvX_Backend_Ideogram46,
@@ -1787,6 +1728,7 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_Image_Editor": "ComfyUI-jvXimage-editor",
     "jvX_Backend_QwenImage21": "jvX Backend: Qwen-Image-2.1",
+    "jvX_Backend_QwenEdit2511": "jvX Backend: Qwen-Image-Edit-2511",
     "jvX_Backend_MiniMaxH3": "jvX Backend: MiniMax-H3-Image",
     "jvX_Backend_Flux3Klein": "jvX Backend: FLUX 3 Image Klein",
     "jvX_Backend_Ideogram46": "jvX Backend: Ideogram 4.6 dev",
