@@ -84,7 +84,7 @@ To erase existing text (on signs, whiteboards, packaging, etc.) and replace it w
 
 1. Add a Backend node from **`jvX / jvXimage-editor / Backends`** (e.g., `jvX Backend: Qwen-Image-2.1`, `jvX Backend: MiniMax-H3-Image`, or `jvX Backend: FLUX 3 Image Klein`) and connect its `model`, `clip`, and `vae`.
 2. Add **`ComfyUI-jvXimage-editor`** from **`jvX / jvXimage-editor`** and connect the Backend node's `backend` output to the Editor's `backend` input.
-   - The topbar badge updates automatically (e.g., `● Qwen 2.1`, `● MiniMax H3`, `● FLUX 3 Klein`) and adopts the model's recommended defaults (`steps`, `Draft scale/steps`, `CFG`, `multiple`, `MP presets`, and `Guide Mode`).
+   - The topbar badge updates automatically (e.g., `● Qwen 2.1`, `● MiniMax H3`, `● FLUX 3 Klein`) remembers your custom sampler settings per backend (loading recommended defaults for `steps`, `Draft scale/steps/CFG`, `CFG`, `multiple`, and `Guide Mode` on first switch, with `↺ Defaults` to reset), including through `Branch` / `Switch` / `Reroute` nodes.
 3. Drop an image (or Camera RAW file) onto the canvas, draw a BBox / attach a reference / add Text, and click **⚡ Draft** or **▶ Run**.
 
 ---

@@ -213,27 +213,159 @@ const BACKEND_PROFILES = {
     },
 };
 
+function _getGraphLink(graph, linkId) {
+    if (!graph || linkId == null) return null;
+    const links = graph.links;
+    return (links && typeof links.get === "function") ? links.get(linkId) : links?.[linkId];
+}
+
+function _getGraphNodeById(graph, id) {
+    if (!graph || id == null) return null;
+    if (typeof graph.getNodeById === "function") return graph.getNodeById(id);
+    return (graph._nodes || []).find((n) => n && n.id === id) || null;
+}
+
+function _pickUpstreamBackendInput(upNode, graph) {
+    const inputs = Array.isArray(upNode?.inputs) ? upNode.inputs : [];
+    if (!inputs.length) return { matched: false, input: null };
+
+    const widgets = Array.isArray(upNode?.widgets) ? upNode.widgets : [];
+    const getWidgetVal = (w, idx) => (w && w.value !== undefined ? w.value : upNode?.widgets_values?.[idx]);
+
+    // Data-carrying inputs (exclude pure control/selector widgets unless they are the only inputs)
+    const dataInputs = inputs.filter((inp) => {
+        if (!inp) return false;
+        if (inp.widget) {
+            const t = String(inp.type || "").toUpperCase();
+            if (t === "BOOLEAN" || t === "INT" || t === "FLOAT" || t === "COMBO" || t === "STRING") return false;
+        }
+        return true;
+    });
+    const candInputs = dataInputs.length ? dataInputs : inputs;
+
+    // 1) Boolean switch (e.g. ComfySwitchNode: switch -> on_true / on_false)
+    const boolWIdx = widgets.findIndex((w) => {
+        const wn = String(w?.name || "").toLowerCase();
+        return wn === "switch" || wn === "boolean" || wn === "select_true" || w?.type === "toggle";
+    });
+    if (boolWIdx >= 0) {
+        const bv = Boolean(getWidgetVal(widgets[boolWIdx], boolWIdx));
+        const wantName = bv ? "on_true" : "on_false";
+        const hit = inputs.find((i) => i && String(i.name || "").toLowerCase() === wantName);
+        if (hit) return { matched: true, input: hit };
+        if (candInputs.length >= 2) {
+            return { matched: true, input: bv ? candInputs[1] : candInputs[0] };
+        }
+    }
+
+    // 2) Named / Indexed selector widget (e.g. BranchNode `branch`, ImpactSwitch `select`, LazySwitch `index`)
+    const selectorPriority = ["branch", "select", "index", "input", "active", "which", "slot", "choice", "mode"];
+    let selWIdx = -1;
+    for (const key of selectorPriority) {
+        const idx = widgets.findIndex((w) => String(w?.name || "").toLowerCase() === key);
+        if (idx >= 0) {
+            selWIdx = idx;
+            break;
+        }
+    }
+    if (selWIdx < 0) {
+        selWIdx = widgets.findIndex((w) => {
+            const wn = String(w?.name || "").toLowerCase();
+            return selectorPriority.some((k) => wn.includes(k));
+        });
+    }
+
+    if (selWIdx >= 0) {
+        const rawVal = getWidgetVal(widgets[selWIdx], selWIdx);
+        if (rawVal != null && rawVal !== "") {
+            const strVal = String(rawVal).trim();
+            const lowVal = strVal.toLowerCase();
+
+            // 2a) Match input by exact label / localized_name / name (handles BranchNode custom labels like "Moss-Image")
+            const exact = candInputs.find((i) =>
+                i && (i.label === strVal || i.localized_name === strVal || i.name === strVal)
+            );
+            if (exact) return { matched: true, input: exact };
+
+            const ciHit = candInputs.find((i) =>
+                i && (
+                    String(i.label || "").trim().toLowerCase() === lowVal ||
+                    String(i.localized_name || "").trim().toLowerCase() === lowVal ||
+                    String(i.name || "").trim().toLowerCase() === lowVal
+                )
+            );
+            if (ciHit) return { matched: true, input: ciHit };
+
+            // 2b) Numeric index (0-based or 1-based)
+            const numVal = Number(rawVal);
+            if (Number.isInteger(numVal)) {
+                const bySuffix = candInputs.find((i) => {
+                    const nm = String(i?.name || "").toLowerCase();
+                    return nm === `branch${numVal}` || nm === `input_${numVal}` || nm === `input${numVal}` || nm === `on_${numVal}`;
+                });
+                if (bySuffix) return { matched: true, input: bySuffix };
+                const hasZeroName = candInputs.some((i) => /(?:^|_)0$/.test(String(i?.name || "")));
+                const idx0 = hasZeroName ? numVal : (numVal >= 1 && numVal <= candInputs.length ? numVal - 1 : numVal);
+                if (idx0 >= 0 && idx0 < candInputs.length) {
+                    return { matched: true, input: candInputs[idx0] };
+                }
+            }
+        }
+    }
+
+    // 3) Fallback (Reroute, Any Switch, Bypassed node): first connected non-muted input
+    const linkedCands = candInputs.filter((i) => i && i.link != null);
+    if (!linkedCands.length) return { matched: false, input: null };
+    for (const cInp of linkedCands) {
+        const lObj = _getGraphLink(graph, cInp.link);
+        const oNode = lObj ? _getGraphNodeById(graph, lObj.origin_id) : null;
+        // Skip muted (mode === 2) branches when doing Any-Switch fallback
+        if (oNode && oNode.mode !== 2) {
+            return { matched: true, input: cInp };
+        }
+    }
+    return { matched: true, input: linkedCands[0] };
+}
+
 function detectConnectedBackendProfile(node) {
     try {
         if (!node || !Array.isArray(node.inputs) || !node.graph) return BACKEND_PROFILES.canvas_only;
         const inp = node.inputs.find((i) => i && i.name === "backend");
         if (!inp || inp.link == null) return BACKEND_PROFILES.canvas_only;
-        const links = node.graph.links;
-        const linkObj = (links && typeof links.get === "function") ? links.get(inp.link) : links?.[inp.link];
-        if (!linkObj) return BACKEND_PROFILES.canvas_only;
-        const originId = linkObj.origin_id;
-        const originNode = (typeof node.graph.getNodeById === "function")
-            ? node.graph.getNodeById(originId)
-            : (node.graph._nodes || []).find((n) => n && n.id === originId);
-        const oType = String(originNode?.type || originNode?.comfyClass || "");
-        for (const prof of Object.values(BACKEND_PROFILES)) {
-            if (prof.nodeType && oType === prof.nodeType) return prof;
+
+        const graph = node.graph;
+        const visited = new Set([node.id]);
+        let curLinkId = inp.link;
+        let firstUnknownType = "";
+
+        for (let depth = 0; depth < 16 && curLinkId != null; depth++) {
+            const linkObj = _getGraphLink(graph, curLinkId);
+            if (!linkObj) break;
+            const originNode = _getGraphNodeById(graph, linkObj.origin_id);
+            if (!originNode || visited.has(originNode.id)) break;
+            visited.add(originNode.id);
+
+            const oType = String(originNode.type || originNode.comfyClass || "");
+            for (const prof of Object.values(BACKEND_PROFILES)) {
+                if (prof.nodeType && oType === prof.nodeType) return prof;
+            }
+            if (!firstUnknownType && oType) firstUnknownType = oType;
+
+            const picked = _pickUpstreamBackendInput(originNode, graph);
+            if (!picked.matched) break;
+            if (!picked.input || picked.input.link == null) {
+                // Active branch/switch slot is explicitly unconnected -> treat as Canvas Only
+                return BACKEND_PROFILES.canvas_only;
+            }
+            curLinkId = picked.input.link;
         }
+
+        if (!firstUnknownType) return BACKEND_PROFILES.canvas_only;
         return {
             ...BACKEND_PROFILES.qwen21,
             id: "custom",
-            name: oType || "Custom Backend",
-            short: oType ? oType.replace(/^jvX_Backend_/, "") : "Custom",
+            name: firstUnknownType,
+            short: firstUnknownType.replace(/^jvX_Backend_/, ""),
             color: "#14b8a6",
         };
     } catch {
@@ -1861,13 +1993,59 @@ function startIoPoll() {
                 continue;
             }
             applyIoCollapseDOM(entry);
+            if (typeof entry.onPoll === "function") entry.onPoll();
         }
     }, 200);
 }
 
 // ---------------------------------------------------------------------------
-// Default State & Normalization
+// Default State & Normalization (with per-backend sampler persistence)
 // ---------------------------------------------------------------------------
+function getBackendKey(prof) {
+    if (!prof || prof.id === "canvas_only") return "";
+    return prof.id === "custom" ? `custom:${prof.name || "unknown"}` : String(prof.id);
+}
+
+function normalizeBackendSettingEntry(raw) {
+    const v = (raw && typeof raw === "object") ? raw : {};
+    const samplerStr = String(v.sampler || "euler");
+    const schedulerStr = String(v.scheduler || "simple");
+    const cfgVal = Number(clamp(Number(v.cfg ?? 1.0), 0.5, 20).toFixed(2));
+    return {
+        steps: Math.round(clamp(Number(v.steps ?? 8), 1, 100)),
+        cfg: cfgVal,
+        denoise: Number(clamp(Number(v.denoise ?? 1.0), 0.05, 1.0).toFixed(2)),
+        sampler: samplerStr,
+        scheduler: schedulerStr,
+        draftScale: Number(clamp(Number(v.draftScale ?? 0.25), 0.25, 1.0).toFixed(2)),
+        draftSteps: Math.round(clamp(Number(v.draftSteps ?? 3), 1, 30)),
+        draftCfg: Number(clamp(Number(v.draftCfg ?? cfgVal), 0.5, 10).toFixed(2)),
+        draftSampler: String(v.draftSampler || samplerStr),
+        draftScheduler: String(v.draftScheduler || schedulerStr),
+        multiple: normalizeMultiple(v.multiple ?? 8),
+        guideMode: ["auto", "annotated", "coords"].includes(String(v.guideMode || "auto"))
+            ? String(v.guideMode)
+            : "auto",
+    };
+}
+
+function captureBackendSettingsFromState(st) {
+    return normalizeBackendSettingEntry({
+        steps: st?.sampler?.steps,
+        cfg: st?.sampler?.cfg,
+        denoise: st?.sampler?.denoise,
+        sampler: st?.sampler?.sampler,
+        scheduler: st?.sampler?.scheduler,
+        draftScale: st?.draft?.scale,
+        draftSteps: st?.draft?.steps,
+        draftCfg: st?.draft?.cfg,
+        draftSampler: st?.draft?.sampler || st?.sampler?.sampler,
+        draftScheduler: st?.draft?.scheduler || st?.sampler?.scheduler,
+        multiple: st?.canvas?.multiple,
+        guideMode: st?.prompt?.guideMode,
+    });
+}
+
 function defaultBgLayer() {
     return {
         name: "",
@@ -1889,6 +2067,7 @@ function defaultState() {
         slotsCollapsed: false,
         runMode: "full",
         lastBackendId: "",
+        backendSettings: {},
         runNonce: 0,
         canvas: {
             width: 1024,
@@ -2001,6 +2180,17 @@ function normalizeState(raw) {
         prompt: { ...def.prompt, ...(raw.prompt || {}) },
         sampler: mergedSampler,
         draft: mergedDraft,
+        backendSettings: (() => {
+            const rawBs = (raw.backendSettings && typeof raw.backendSettings === "object" && !Array.isArray(raw.backendSettings))
+                ? raw.backendSettings
+                : {};
+            const out = {};
+            for (const [k, v] of Object.entries(rawBs)) {
+                if (!k || k === "canvas_only" || !v || typeof v !== "object") continue;
+                out[String(k)] = normalizeBackendSettingEntry(v);
+            }
+            return out;
+        })(),
         multiAngle: (() => {
             const src = (raw.multiAngle && typeof raw.multiAngle === "object") ? raw.multiAngle : {};
             const az = clamp(Math.round(Number(src.azimuth || 0)), -180, 180);
@@ -2274,12 +2464,24 @@ function attachImageEditorUI(node) {
         updateUndoButtons();
     }
 
+    let _activeSettingsBackendKey = "";
+    let _pendingAdoptFromLegacyCustom = false;
+
+    function saveActiveBackendSettings() {
+        if (!_activeSettingsBackendKey || _activeSettingsBackendKey === "canvas_only") return;
+        if (!state.backendSettings || typeof state.backendSettings !== "object") {
+            state.backendSettings = {};
+        }
+        state.backendSettings[_activeSettingsBackendKey] = captureBackendSettingsFromState(state);
+    }
+
     let _persistTimer = null;
     function persistStateImmediate() {
         if (_persistTimer) {
             clearTimeout(_persistTimer);
             _persistTimer = null;
         }
+        saveActiveBackendSettings();
         sanitizeNodeProperties(node);
         node.properties = node.properties || {};
         if (isSizePair(node.size)) {
@@ -2293,6 +2495,7 @@ function attachImageEditorUI(node) {
     }
 
     function persistState() {
+        saveActiveBackendSettings();
         if (_persistTimer) clearTimeout(_persistTimer);
         _persistTimer = setTimeout(persistStateImmediate, 90);
     }
@@ -2716,11 +2919,27 @@ function attachImageEditorUI(node) {
         ioBtn.classList.toggle("expanded", !state.slotsCollapsed);
     }
 
+    let _lastPolledBackendSig = "";
+    function pollUpstreamBackendChange() {
+        const prof = getActiveBackendProfile();
+        const sig = `${getBackendKey(prof) || "canvas_only"}|${prof.short}`;
+        if (!_lastPolledBackendSig) {
+            _lastPolledBackendSig = sig;
+            return;
+        }
+        if (sig !== _lastPolledBackendSig) {
+            _lastPolledBackendSig = sig;
+            syncBackendBadge(true);
+            if (viewMode === "angle") renderAnglePreview();
+        }
+    }
+
     const ioEntry = {
         node,
         rootEl: root,
         getCollapsed: () => state.slotsCollapsed,
         updateBtn: updateIoBtnLabel,
+        onPoll: pollUpstreamBackendChange,
     };
 
     function ensureRegistered() {
@@ -2958,29 +3177,72 @@ function attachImageEditorUI(node) {
         return detectConnectedBackendProfile(node);
     }
 
+    function applyBackendSettingsSnapshot(snap, multipleFallback = 8) {
+        if (!snap || typeof snap !== "object") return;
+        const norm = normalizeBackendSettingEntry({ ...snap, multiple: snap.multiple ?? multipleFallback });
+        state.sampler.steps = norm.steps;
+        state.sampler.cfg = norm.cfg;
+        state.sampler.denoise = norm.denoise;
+        state.sampler.sampler = norm.sampler;
+        state.sampler.scheduler = norm.scheduler;
+        state.draft.scale = norm.draftScale;
+        state.draft.steps = norm.draftSteps;
+        state.draft.cfg = norm.draftCfg;
+        state.draft.sampler = norm.draftSampler;
+        state.draft.scheduler = norm.draftScheduler;
+        state.canvas.multiple = norm.multiple;
+        state.canvas.width = snapDim(state.canvas.width, norm.multiple);
+        state.canvas.height = snapDim(state.canvas.height, norm.multiple);
+        state.prompt.guideMode = norm.guideMode;
+    }
+
     function applyBackendDefaults(prof, announce = true) {
         if (!prof || prof.id === "canvas_only") return;
-        state.sampler.steps = prof.steps;
-        state.sampler.cfg = prof.cfg;
-        state.sampler.sampler = prof.sampler;
-        state.sampler.scheduler = prof.scheduler;
-        state.draft.steps = prof.draftSteps;
-        state.draft.scale = prof.draftScale;
-        state.canvas.multiple = prof.multiple;
-        state.canvas.width = snapDim(state.canvas.width, prof.multiple);
-        state.canvas.height = snapDim(state.canvas.height, prof.multiple);
-        state.prompt.guideMode = "auto";
-        state.lastBackendId = prof.id;
+        const key = getBackendKey(prof);
+        applyBackendSettingsSnapshot({
+            steps: prof.steps,
+            cfg: prof.cfg,
+            denoise: 1.0,
+            sampler: prof.sampler,
+            scheduler: prof.scheduler,
+            draftScale: prof.draftScale,
+            draftSteps: prof.draftSteps,
+            draftCfg: clamp(Number(prof.cfg ?? 1.0), 0.5, 10),
+            draftSampler: prof.sampler,
+            draftScheduler: prof.scheduler,
+            multiple: prof.multiple,
+            guideMode: "auto",
+        }, prof.multiple);
+        state.lastBackendId = key;
+        _activeSettingsBackendKey = key;
+        _pendingAdoptFromLegacyCustom = false;
         persistState();
         renderSidebar();
         renderCanvas();
         if (announce) {
-            statusEl.textContent = `Applied ${prof.name} defaults (${prof.steps}st, mult ${prof.multiple})`;
+            statusEl.textContent = `Applied ${prof.name} defaults (${prof.steps}st, CFG ${prof.cfg}, mult ${prof.multiple})`;
+        }
+    }
+
+    function restoreBackendSettings(prof, savedSnap, announce = true) {
+        if (!prof || prof.id === "canvas_only" || !savedSnap) return;
+        const key = getBackendKey(prof);
+        applyBackendSettingsSnapshot(savedSnap, prof.multiple);
+        state.lastBackendId = key;
+        _activeSettingsBackendKey = key;
+        _pendingAdoptFromLegacyCustom = false;
+        persistState();
+        renderSidebar();
+        renderCanvas();
+        if (announce) {
+            statusEl.textContent = `Restored ${prof.name} settings (${state.sampler.steps}st, CFG ${state.sampler.cfg}, ${state.sampler.sampler})`;
         }
     }
 
     function syncBackendBadge(autoAdoptIfChanged = false) {
         const prof = getActiveBackendProfile();
+        const nextKey = getBackendKey(prof);
+        _lastPolledBackendSig = `${nextKey || "canvas_only"}|${prof.short}`;
         backendPill.textContent = `● ${prof.short}`;
         backendPill.style.borderColor = prof.color;
         backendPill.style.color = prof.color;
@@ -3002,8 +3264,35 @@ function attachImageEditorUI(node) {
                 });
             }
         }
-        if (autoAdoptIfChanged && prof.id !== "canvas_only" && state.lastBackendId !== prof.id) {
-            applyBackendDefaults(prof, true);
+        if (autoAdoptIfChanged) {
+            if (_activeSettingsBackendKey && _activeSettingsBackendKey !== nextKey) {
+                saveActiveBackendSettings();
+            }
+            if (!nextKey) {
+                if (_activeSettingsBackendKey) {
+                    _activeSettingsBackendKey = "";
+                    state.lastBackendId = "";
+                    persistState();
+                    renderSidebar();
+                } else {
+                    renderSidebar();
+                }
+            } else if (_activeSettingsBackendKey !== nextKey) {
+                if (_pendingAdoptFromLegacyCustom) {
+                    _pendingAdoptFromLegacyCustom = false;
+                    state.lastBackendId = nextKey;
+                    _activeSettingsBackendKey = nextKey;
+                    persistState();
+                    renderSidebar();
+                } else {
+                    const saved = state.backendSettings?.[nextKey];
+                    if (saved && typeof saved === "object") {
+                        restoreBackendSettings(prof, saved, true);
+                    } else {
+                        applyBackendDefaults(prof, true);
+                    }
+                }
+            }
         }
         syncToolbar();
     }
@@ -7787,7 +8076,7 @@ function attachImageEditorUI(node) {
             bDef.className = "jvx-ie-btn";
             bDef.style.cssText = "padding:1px 5px;font-size:9.5px;text-transform:none;";
             bDef.textContent = "↺ Defaults";
-            bDef.title = `Apply recommended defaults for ${activeProf.name} (${activeProf.steps} steps, CFG ${activeProf.cfg}, multiple ${activeProf.multiple})`;
+            bDef.title = `Reset ${activeProf.name} to recommended defaults (${activeProf.steps} steps, CFG ${activeProf.cfg}, multiple ${activeProf.multiple})`;
             bDef.addEventListener("click", () => applyBackendDefaults(activeProf, true));
             sHead.append(bDef);
         }
@@ -8783,10 +9072,41 @@ function attachImageEditorUI(node) {
             if (activeTab !== "angle" && state.multiAngle && state.multiAngle.enabled) {
                 state.multiAngle.enabled = false;
             }
+            if (!state.backendSettings || typeof state.backendSettings !== "object") {
+                state.backendSettings = {};
+            }
+            const cfgProf = getActiveBackendProfile();
+            const cfgKey = getBackendKey(cfgProf);
+            if (cfgKey) {
+                _pendingAdoptFromLegacyCustom = false;
+                if (!state.lastBackendId || state.lastBackendId === "custom" || state.lastBackendId === cfgKey) {
+                    state.lastBackendId = cfgKey;
+                    state.backendSettings[cfgKey] = captureBackendSettingsFromState(state);
+                } else {
+                    if (!state.backendSettings[state.lastBackendId]) {
+                        state.backendSettings[state.lastBackendId] = captureBackendSettingsFromState(state);
+                    }
+                    if (!state.backendSettings[cfgKey]) {
+                        state.backendSettings[cfgKey] = captureBackendSettingsFromState(state);
+                    }
+                    state.lastBackendId = cfgKey;
+                }
+                _activeSettingsBackendKey = cfgKey;
+            } else {
+                _activeSettingsBackendKey = "";
+                if (state.lastBackendId === "custom") {
+                    _pendingAdoptFromLegacyCustom = true;
+                } else {
+                    _pendingAdoptFromLegacyCustom = false;
+                    if (state.lastBackendId && state.lastBackendId !== "canvas_only" && !state.backendSettings[state.lastBackendId]) {
+                        state.backendSettings[state.lastBackendId] = captureBackendSettingsFromState(state);
+                    }
+                }
+            }
             selectedLayerId = state.layers.length ? state.layers[state.layers.length - 1].id : null;
             selectedBBoxId = null;
             persistStateImmediate();
-            syncToolbar();
+            syncBackendBadge(false);
             renderSidebar(true);
             refreshCompareImages();
             ensureRegistered();
@@ -9020,6 +9340,22 @@ function attachImageEditorUI(node) {
 
     if (activeTab !== "angle" && state.multiAngle && state.multiAngle.enabled) {
         state.multiAngle.enabled = false;
+    }
+    {
+        const initProf = getActiveBackendProfile();
+        const initKey = getBackendKey(initProf);
+        if (initKey) {
+            _activeSettingsBackendKey = initKey;
+            if (!state.lastBackendId || state.lastBackendId === "custom") {
+                state.lastBackendId = initKey;
+            }
+            if (!state.backendSettings || typeof state.backendSettings !== "object") {
+                state.backendSettings = {};
+            }
+            if (!state.backendSettings[initKey]) {
+                state.backendSettings[initKey] = captureBackendSettingsFromState(state);
+            }
+        }
     }
     syncBackendBadge(false);
     syncToolbar();

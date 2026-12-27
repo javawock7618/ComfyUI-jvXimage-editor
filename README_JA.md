@@ -85,7 +85,7 @@ ComfyUI を再起動し、ブラウザをスーパーリロード（`Ctrl + F5`�
 
 1. **`jvX / jvXimage-editor / Backends`** カテゴリから使いたいモデルのバックエンドノード（例：`jvX Backend: Qwen-Image-2.1`、`jvX Backend: MiniMax-H3-Image`、`jvX Backend: FLUX 3 Image Klein`）を追加し、`model` / `clip` / `vae` を接続します。
 2. **`jvX / jvXimage-editor`** から **`ComfyUI-jvXimage-editor`** を追加し、バックエンドノードの `backend` 出力をエディタの `backend` 入力へ接続します。
-   - 上部バーにモデルバッジ（例：`● Qwen 2.1`、`● MiniMax H3`、`● FLUX 3 Klein`）が表示され、推奨ステップ数・Draft 初期値（`0.25` 倍率・`2〜3` ステップ）・CFG・倍数・MP プリセット・ガイド方式が自動設定されます。
+   - 上部バーにモデルバッジ（例：`● Qwen 2.1`、`● MiniMax H3`、`● FLUX 3 Klein`）が表示され、バックエンドごとにサンプラー設定（Steps・CFG・Denoise・Sampler・Scheduler・Draft 倍率/Steps/CFG・倍数・ガイド方式）を個別記憶します（初回切替時のみ推奨デフォルトを読み込み、`↺ Defaults` ボタンで明示リセット可能）。`Branch` / `Switch` / `Reroute` 経由の切替にも自動追従します。
 3. キャンバスへ画像（または Camera RAW）をドラッグ＆ドロップし、BBox 描画・参照画像ドロップ・Text 配置などを行って **⚡ Draft** または **▶ Run** をクリックします。
 
 ---
