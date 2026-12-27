@@ -600,7 +600,7 @@ class jvX_Image_Editor:
 
         # Detect multi-panel character turnaround sheet (e.g. [Front | Side | Back] or [Close-up | Front | Side | Back])
         turnaround_info = {"is_turnaround": False, "panel_count": 0, "has_closeup": False, "panels": []}
-        if (not is_t2i) and bbox_ref_pils:
+        if (not is_t2i) and (bbox_ref_pils or any(bb.get("visible", True) for bb in bboxes)):
             try:
                 turnaround_info = detect_turnaround_sheet_info(composite_pil)
                 if turnaround_info.get("is_turnaround"):
@@ -709,23 +709,28 @@ class jvX_Image_Editor:
             if len(vis_bbs_list) == 1:
                 _t_idx, _t_bb = vis_bbs_list[0]
                 _t_key = _t_bb.get("id") or f"idx_{_t_idx}"
-                _t_area = float(_t_bb.get("w", 0.0)) * float(_t_bb.get("h", 0.0))
+                _t_w = float(_t_bb.get("w", 0.0))
                 _t_h = float(_t_bb.get("h", 0.0))
+                _t_area = _t_w * _t_h
+                _t_has_ref = bool(bbox_ref_tags.get(_t_key))
+                _t_has_txt = bool(str(_t_bb.get("prompt") or "").strip())
+                # On a multi-panel turnaround sheet, only promote a single BBox to full-sheet Try-On
+                # when the user actually enclosed most of the sheet (not a single panel like X 0%-28%).
+                _is_ta_sheet = bool(turnaround_info.get("is_turnaround"))
+                _covers_scope = (_t_w >= 0.65 and _t_area >= 0.55) if _is_ta_sheet else (_t_area >= 0.22 or _t_h >= 0.55)
                 if (
-                    bool(bbox_ref_tags.get(_t_key))
+                    (_t_has_ref or _t_has_txt)
                     and is_tryon_bbox(_t_bb, translate_to_en=translate_to_en)
-                    and (_t_area >= 0.22 or _t_h >= 0.55)
+                    and _covers_scope
                 ):
                     is_single_main_tryon = True
             elif turnaround_info.get("is_turnaround"):
-                # Multi-panel turnaround sheet with 2+ Try-On BBoxes sharing the exact same garment Ref:
+                # Multi-panel turnaround sheet with 2+ Try-On BBoxes sharing the same Ref OR all text-only:
                 # unify into a single clean full-frame turnaround Try-On pass for 100% cross-view consistency.
                 _ta_refs = {bbox_ref_tags.get(b.get("id") or f"idx_{i}", "") for i, b in vis_bbs_list}
-                if (
-                    len(_ta_refs) == 1
-                    and "" not in _ta_refs
-                    and all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_list)
-                ):
+                _ta_all_tryon = all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_list)
+                _ta_has_text = any(bool(str(b.get("prompt") or "").strip()) for _, b in vis_bbs_list)
+                if len(_ta_refs) == 1 and _ta_all_tryon and ("" not in _ta_refs or _ta_has_text):
                     is_single_main_tryon = True
                     print(
                         f"[ComfyUI-jvXimage-editor] Unified {len(vis_bbs_list)} turnaround Try-On BBoxes into "
@@ -775,6 +780,7 @@ class jvX_Image_Editor:
             primary_tag=primary_tag,
             use_json_bbox=bool(caps.use_json_bbox_prompt),
             turnaround_info=turnaround_info,
+            concise_tryon=(caps.backend_id == "moss_image"),
         )
         if is_t2i:
             image_list = list(extra_ref_tensors)
@@ -1407,15 +1413,17 @@ class jvX_Image_Editor:
 
             preserve_mode = str(prompt_cfg.get("preserveUnmasked") or "auto").lower().strip()
             has_global_prompt = bool(effective_global_prompt)
-            # Native JSON BBox models (FLUX 3 Image Klein) preserve unmasked areas natively in 1 pass;
-            # forcing BBox-border cutout stitching in "auto" mode creates visible seams on desk legs/frames.
+            mask_cov = float((mask_np > 0.05).mean()) if has_mask else 0.0
+            is_partial_mask = has_mask and (mask_cov < 0.92)
+            # Strictly preserve unmasked pixels outside partial BBoxes across ALL backends whenever
+            # Global prompt is empty (and whenever preserve_mode == "always"), so regions outside the
+            # user's drawn BBox are never overwritten or drifted.
             should_preserve_unmasked = (
                 (not is_t2i)
-                and has_mask
-                and (not is_single_main_tryon)
+                and is_partial_mask
                 and (
                     preserve_mode == "always"
-                    or (preserve_mode == "auto" and (not has_global_prompt) and (not caps.use_json_bbox_prompt))
+                    or (preserve_mode == "auto" and (not has_global_prompt))
                 )
             )
             if should_preserve_unmasked:
