@@ -174,7 +174,7 @@ const BACKEND_PROFILES = {
         short: "MOSS-Image",
         color: "#22c55e",
         steps: 30,
-        cfg: 3.0,
+        cfg: 4.0,
         sampler: "euler",
         scheduler: "simple",
         multiple: 16,
@@ -2120,6 +2120,7 @@ function defaultState() {
         },
         faceDetailer: {
             mode: "auto",
+            denoise: 0.45,
             maxFacePct: 18,
             maxFaces: 4,
             useBBoxRef: true,
@@ -2223,6 +2224,7 @@ function normalizeState(raw) {
             const mode = fc.mode === "off" ? "off" : "auto";
             return {
                 mode,
+                denoise: Number(clamp(Number(fc.denoise ?? 0.45), 0.10, 1.00).toFixed(2)),
                 maxFacePct: clamp(Math.round(Number(fc.maxFacePct ?? 18)), 5, 65),
                 maxFaces: clamp(Math.round(Number(fc.maxFaces ?? 4)), 1, 8),
                 useBBoxRef: fc.useBBoxRef !== false,
@@ -8282,8 +8284,9 @@ function attachImageEditorUI(node) {
 
         // Automatic Face Detailer (Post-Process)
         if (!state.faceDetailer || typeof state.faceDetailer !== "object") {
-            state.faceDetailer = { mode: "auto", maxFacePct: 18, maxFaces: 4, useBBoxRef: true };
+            state.faceDetailer = { mode: "auto", denoise: 0.45, maxFacePct: 18, maxFaces: 4, useBBoxRef: true };
         }
+        if (state.faceDetailer.denoise == null) state.faceDetailer.denoise = 0.45;
         const fd = state.faceDetailer;
         const fdSec = document.createElement("div");
         fdSec.className = "jvx-ie-sec";
@@ -8320,6 +8323,7 @@ function attachImageEditorUI(node) {
             const fdGrid = document.createElement("div");
             fdGrid.className = "jvx-ie-grid2";
             fdGrid.append(
+                mkSNum(fd, "denoise", "Denoise", 0.05, 0.10, 1.00, null, 2),
                 mkSNum(fd, "maxFacePct", "Trigger < (%)", 1, 5, 65, null, 0),
                 mkSNum(fd, "maxFaces", "Max Faces", 1, 1, 8, null, 0),
             );

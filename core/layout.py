@@ -57,16 +57,33 @@ _TRYON_PROMPT_RE = re.compile(
 )
 
 
+_TRYON_EDIT_VERB_RE = re.compile(
+    r"(?:着せる|着せて|着せ替え|着替える|着替えて|変更|変え|置き換え|差し替え|"
+    r"\bchange\b|\breplace\b|\bswap\b|\bturn\b|\bwear(?:ing)?\b|\bdress(?:ed|ing)?\b|\btry[\s-]*on\b)",
+    flags=re.IGNORECASE,
+)
+
+
 def is_tryon_bbox(bb: dict, translate_to_en: bool = False) -> bool:
     if not isinstance(bb, dict):
         return False
     if bb.get("_tryon"):
         return True
     act = str(bb.get("action") or "edit").strip().lower()
-    if act != "replace":
+    if act not in ("replace", "edit", "add"):
         return False
     raw_p = str(bb.get("prompt") or "").strip()
     if not raw_p:
+        return False
+    if act != "replace":
+        # For Add/Edit without Ref, require both a clothing keyword AND a clothing-change/wear verb
+        if str(bb.get("refPath") or "").strip():
+            return False
+        if _TRYON_PROMPT_RE.search(raw_p) and _TRYON_EDIT_VERB_RE.search(raw_p):
+            return True
+        if translate_to_en and contains_non_ascii(raw_p):
+            en = translate_to_english(raw_p)
+            return bool(_TRYON_PROMPT_RE.search(en) and _TRYON_EDIT_VERB_RE.search(en))
         return False
     if _TRYON_PROMPT_RE.search(raw_p):
         return True
@@ -82,20 +99,28 @@ def build_direct_tryon_prompt(
     extra_prompt: str = "",
     global_edit_prompt: str = "",
     orientation_hint: str = "",
+    concise: bool = False,
 ) -> str:
     """Concise, zero-branch, neck-to-toe Virtual Try-On prompt matching the
-    native editing distribution of Qwen-Image-2.1, MiniMax-H3-Image, FLUX 3 Image Klein, and Ideogram 4.6."""
+    native editing distribution of Qwen-Image-2.1, MiniMax-H3-Image, FLUX 3 Image Klein, Ideogram 4.6, and MOSS-Image."""
     extra = str(extra_prompt or "").strip().rstrip(". ")
     extra_clause = f" ({extra})" if extra else ""
     orient = str(orientation_hint or "").strip()
+    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
+    bg_clause = f" Also transform the scene: {bg_extra}." if bg_extra else ""
+    if concise:
+        orient_short = f" Keep the exact {orient} orientation." if orient else ""
+        return (
+            f"Dress the person in {primary_tag} in the exact outfit shown in {ref_tag}{extra_clause}. "
+            f"Replace their current clothing with the garment from {ref_tag} naturally fitted to their body.{orient_short} "
+            f"Keep the exact same person, face, hairstyle, pose, lighting, and background from {primary_tag}.{bg_clause}"
+        )
     orient_clause = (
         f" Strictly maintain the exact {orient} orientation of the person in {primary_tag} "
         f"(render the garments accurately from this {orient} perspective without turning the person around)."
         if orient
         else ""
     )
-    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
-    bg_clause = f" Also transform the scene: {bg_extra}." if bg_extra else ""
     return (
         f"Dress the person in {primary_tag} from neck to toe in the exact complete outfit shown in {ref_tag}{extra_clause}. "
         f"Completely replace all of their current clothing, swimwear, legwear, socks, and shoes with the matching garments, legwear, and footwear shown in {ref_tag}, "
@@ -111,29 +136,119 @@ def build_turnaround_tryon_prompt(
     has_closeup: bool = False,
     extra_prompt: str = "",
     global_edit_prompt: str = "",
+    concise: bool = False,
 ) -> str:
     """Dedicated Virtual Try-On prompt for multi-panel character turnaround sheets
     (e.g. [Front | Side | Back] or [Close-up Portrait | Front | Side | Back]).
-    Ensures 100% consistent outfit transfer across ALL views while preserving panel layout and back/side orientations."""
+    Ensures 100% consistent outfit transfer across ALL views while preserving panel layout, close-up framing, and back/side orientations."""
     extra = str(extra_prompt or "").strip().rstrip(". ")
     extra_clause = f" ({extra})" if extra else ""
     n_p = max(2, int(panel_count or 3))
+    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
+    bg_clause = f" Also transform the background/lighting: {bg_extra}." if bg_extra else ""
+
+    if concise:
+        if has_closeup:
+            return (
+                f"Dress the person in {primary_tag} in the exact outfit from {ref_tag}{extra_clause} across all {n_p} panels. "
+                f"Keep the EXACT original layout of {primary_tag}: preserve the large close-up face-and-shoulders portrait on the far left "
+                f"(DO NOT replace the close-up portrait with a full-body figure; only update the visible neckline and shoulders), "
+                f"and keep the front, 90-degree side profile, and back full-body views on the right in their exact positions and orientations. "
+                f"Keep the exact same person, face, hairstyle, and clean studio background from {primary_tag}.{bg_clause}"
+            )
+        return (
+            f"Dress the person in {primary_tag} in the exact outfit from {ref_tag}{extra_clause} across all {n_p} panels. "
+            f"Keep the exact panel layout, positions, poses, and front/side/back orientations from {primary_tag} without rotating any figure. "
+            f"Keep the exact same person, face, hairstyle, and clean studio background from {primary_tag}.{bg_clause}"
+        )
+
     closeup_clause = (
-        " In the close-up portrait panel, dress the shoulders, collar, and neckline in the exact matching upper garment from "
-        f"{ref_tag}, completely removing all original straps or swimwear."
+        " CRITICAL: preserve the large close-up face-and-shoulders portrait on the far left exactly as a close-up portrait "
+        f"(NEVER replace the close-up portrait with a full-body figure; only dress the visible shoulders, collar, and neckline in the matching upper garment from {ref_tag})."
         if has_closeup
         else ""
     )
-    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
-    bg_clause = f" Also transform the background/lighting: {bg_extra}." if bg_extra else ""
     return (
-        f"Virtual try-on edit of the {n_p}-panel character turnaround sheet in {primary_tag}: "
-        f"dress EVERY view and panel of the person in {primary_tag} consistently from neck to toe in the exact same complete outfit shown in {ref_tag}{extra_clause}. "
-        f"Keep the exact multi-panel turnaround sheet layout, panel count ({n_p} panels), left-to-right order, framing, poses, and body orientations from {primary_tag}: "
+        f"Virtual try-on edit of the {n_p}-panel character sheet in {primary_tag}: "
+        f"dress EVERY panel of the person in {primary_tag} consistently in the exact same complete outfit shown in {ref_tag}{extra_clause}.{closeup_clause} "
+        f"Keep the exact {n_p}-panel layout, left-to-right order, framing, poses, and body orientations from {primary_tag}: "
         f"render the front view wearing the front of the outfit, the side profile view wearing the accurate side silhouette of the exact same garments and shoes, "
-        f"and the rear/back view wearing the accurate back side of the exact same garments and shoes (NEVER turn the back-view or side-view figure to face forward).{closeup_clause} "
+        f"and the rear/back view wearing the accurate back side of the exact same garments and shoes (NEVER turn the back-view or side-view figure to face forward). "
         f"Completely replace 100% of the original clothing, swimwear, bikini, straps, legwear, and footwear in EVERY panel so no original garment remains visible. "
         f"Maintain identical fabric, color, cut, collar, hem length, socks, and shoes across all panels, while preserving the exact same person, face, hairstyle, proportions, and clean studio background from {primary_tag}.{bg_clause}"
+    )
+
+
+def build_text_tryon_prompt(
+    primary_tag: str,
+    edit_instruction: str,
+    global_edit_prompt: str = "",
+    concise: bool = False,
+) -> str:
+    """Clean text-only Virtual Try-On prompt (no reference garment image)."""
+    inst = str(edit_instruction or "").strip().rstrip(". ")
+    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
+    bg_clause = f" Also transform the scene: {bg_extra}." if bg_extra else ""
+    if concise:
+        return (
+            f"Edit {primary_tag}: {inst}. "
+            f"Keep the exact same person, face, hairstyle, pose, framing, all unmentioned clothing, lighting, and background from {primary_tag} unchanged.{bg_clause}"
+        )
+    return (
+        f"Clothing edit on the person in {primary_tag}: {inst}. "
+        f"Fit the updated garment naturally to the person's exact body, pose, and lighting in {primary_tag}. "
+        f"Strictly preserve the exact same person, face, hairstyle, expression, pose, body proportions, "
+        f"all unmentioned clothing/accessories, lighting, and background from {primary_tag}.{bg_clause}"
+    )
+
+
+def build_text_turnaround_tryon_prompt(
+    primary_tag: str,
+    edit_instruction: str,
+    panel_count: int = 3,
+    has_closeup: bool = False,
+    global_edit_prompt: str = "",
+    concise: bool = False,
+) -> str:
+    """Dedicated text-only Virtual Try-On prompt for multi-panel character turnaround sheets
+    (e.g. [Close-up Portrait | Front | Side | Back] or [Front | Side | Back]).
+    Locks panel geometry, close-up portrait framing, strict Front/Side/Back orientations, identity, and unedited garments."""
+    inst = str(edit_instruction or "").strip().rstrip(". ")
+    n_p = max(2, int(panel_count or 3))
+    bg_extra = str(global_edit_prompt or "").strip().rstrip(". ")
+    bg_clause = f" Also transform the background/lighting: {bg_extra}." if bg_extra else ""
+
+    if concise:
+        if has_closeup:
+            return (
+                f"Edit {primary_tag}: {inst}. Apply this clothing change consistently across all {n_p} panels. "
+                f"Keep the EXACT layout of {primary_tag}: keep the large close-up face-and-shoulders portrait on the far left "
+                f"(DO NOT replace the close-up portrait with a full-body figure; only change the visible top on the shoulders), "
+                f"and keep the front, side profile, and back full-body views on the right in their exact positions and angles. "
+                f"Keep the face, hair, unmentioned clothing, and clean background unchanged.{bg_clause}"
+            )
+        return (
+            f"Edit {primary_tag}: {inst}. Apply this clothing change consistently across all {n_p} views. "
+            f"Keep the exact panel layout, positions, poses, front/side/back angles, face, hair, unmentioned clothing, and background of {primary_tag} unchanged.{bg_clause}"
+        )
+
+    closeup_clause = (
+        " CRITICAL: preserve the large close-up face-and-shoulders portrait on the far left exactly as a close-up portrait "
+        "(NEVER replace the close-up portrait with a full-body figure; only update the visible neckline, collar, and shoulders to match the changed garment)."
+        if has_closeup
+        else ""
+    )
+    return (
+        f"Clothing edit on the {n_p}-panel character sheet in {primary_tag}: {inst}. "
+        f"Apply this exact clothing change consistently across ALL {n_p} panels of the person in {primary_tag}.{closeup_clause} "
+        f"Strictly keep the exact {n_p}-panel layout, left-to-right order, image alignment, "
+        f"framing, scale, poses, and body orientations from {primary_tag}: "
+        f"keep the front view facing straight forward, the side profile view in a strict 90-degree side profile, "
+        f"and the rear/back view facing strictly away from the camera showing the accurate back of the garment "
+        f"(NEVER rotate, turn, or shift any figure or camera angle). "
+        f"Maintain identical fabric, color, cut, collar, sleeves, and hem length across every panel, "
+        f"while preserving 100% of the exact same person, face, hairstyle, expression, body proportions, "
+        f"all unmentioned garments/footwear, and the clean studio background from {primary_tag}.{bg_clause}"
     )
 
 
@@ -983,7 +1098,8 @@ def assemble_flux3_json_bbox_prompt(
     has_text_el = any(el.get("type") == "text" for el in raw_elements)
     if (not is_t2i) and (not has_text_el) and vis_bbs_all:
         ref_set = {bbox_ref_tags.get(b.get("id") or f"idx_{i}", "") for i, b in vis_bbs_all}
-        if len(ref_set) == 1 and "" not in ref_set and all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_all):
+        all_tryon = all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_all)
+        if len(ref_set) == 1 and all_tryon:
             ref0 = next(iter(ref_set))
             ta_info = turnaround_info if isinstance(turnaround_info, dict) else {}
             is_ta = bool(ta_info.get("is_turnaround")) and (
@@ -991,22 +1107,38 @@ def assemble_flux3_json_bbox_prompt(
             )
             raw_prompts = [str(b.get("prompt") or "").strip() for _, b in vis_bbs_all if str(b.get("prompt") or "").strip()]
             tr_p0 = _normalize_en(raw_prompts[0], translate_to_en=translate_to_en) if raw_prompts else ""
-            if is_ta:
-                return build_turnaround_tryon_prompt(
-                    primary_tag="image 1",
-                    ref_tag=ref0,
-                    panel_count=int(ta_info.get("panel_count", 3) or 3),
-                    has_closeup=bool(ta_info.get("has_closeup", False)),
-                    extra_prompt=tr_p0,
-                    global_edit_prompt=base_text,
-                )
-            if len(vis_bbs_all) == 1:
-                return build_direct_tryon_prompt(
-                    primary_tag="image 1",
-                    ref_tag=ref0,
-                    extra_prompt=tr_p0,
-                    global_edit_prompt=base_text,
-                )
+            if ref0:
+                if is_ta:
+                    return build_turnaround_tryon_prompt(
+                        primary_tag="image 1",
+                        ref_tag=ref0,
+                        panel_count=int(ta_info.get("panel_count", 3) or 3),
+                        has_closeup=bool(ta_info.get("has_closeup", False)),
+                        extra_prompt=tr_p0,
+                        global_edit_prompt=base_text,
+                    )
+                if len(vis_bbs_all) == 1:
+                    return build_direct_tryon_prompt(
+                        primary_tag="image 1",
+                        ref_tag=ref0,
+                        extra_prompt=tr_p0,
+                        global_edit_prompt=base_text,
+                    )
+            elif tr_p0:
+                if is_ta:
+                    return build_text_turnaround_tryon_prompt(
+                        primary_tag="image 1",
+                        edit_instruction=tr_p0,
+                        panel_count=int(ta_info.get("panel_count", 3) or 3),
+                        has_closeup=bool(ta_info.get("has_closeup", False)),
+                        global_edit_prompt=base_text,
+                    )
+                if len(vis_bbs_all) == 1:
+                    return build_text_tryon_prompt(
+                        primary_tag="image 1",
+                        edit_instruction=tr_p0,
+                        global_edit_prompt=base_text,
+                    )
 
     if not raw_elements:
         if (not is_t2i) and base_text and ("image 1" not in base_text.lower()):
@@ -1125,6 +1257,7 @@ def assemble_prompt(
     primary_tag: str = "<image1>",
     use_json_bbox: bool = False,
     turnaround_info: dict = None,
+    concise_tryon: bool = False,
 ) -> str:
     bbox_ref_tags = bbox_ref_tags or {}
 
@@ -1300,7 +1433,8 @@ def assemble_prompt(
     vis_bbs_edit = [(i, b) for i, b in enumerate(bboxes or []) if b.get("visible", True)]
     if vis_bbs_edit and (not text_lines):
         ref_set = {bbox_ref_tags.get(b.get("id") or f"idx_{i}", "") for i, b in vis_bbs_edit}
-        if len(ref_set) == 1 and "" not in ref_set and all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_edit):
+        all_tryon = all(is_tryon_bbox(b, translate_to_en=translate_to_en) for _, b in vis_bbs_edit)
+        if len(ref_set) == 1 and all_tryon:
             ref0 = next(iter(ref_set))
             ta_info = turnaround_info if isinstance(turnaround_info, dict) else {}
             is_ta = bool(ta_info.get("is_turnaround")) and (
@@ -1308,22 +1442,42 @@ def assemble_prompt(
             )
             raw_prompts = [str(b.get("prompt") or "").strip() for _, b in vis_bbs_edit if str(b.get("prompt") or "").strip()]
             tr_p0 = _normalize_en(raw_prompts[0], translate_to_en=translate_to_en) if raw_prompts else ""
-            if is_ta:
-                return build_turnaround_tryon_prompt(
-                    primary_tag=primary_tag,
-                    ref_tag=ref0,
-                    panel_count=int(ta_info.get("panel_count", 3) or 3),
-                    has_closeup=bool(ta_info.get("has_closeup", False)),
-                    extra_prompt=tr_p0,
-                    global_edit_prompt=global_edit_text,
-                )
-            if len(vis_bbs_edit) == 1:
-                return build_direct_tryon_prompt(
-                    primary_tag=primary_tag,
-                    ref_tag=ref0,
-                    extra_prompt=tr_p0,
-                    global_edit_prompt=global_edit_text,
-                )
+            if ref0:
+                if is_ta:
+                    return build_turnaround_tryon_prompt(
+                        primary_tag=primary_tag,
+                        ref_tag=ref0,
+                        panel_count=int(ta_info.get("panel_count", 3) or 3),
+                        has_closeup=bool(ta_info.get("has_closeup", False)),
+                        extra_prompt=tr_p0,
+                        global_edit_prompt=global_edit_text,
+                        concise=concise_tryon,
+                    )
+                if len(vis_bbs_edit) == 1:
+                    return build_direct_tryon_prompt(
+                        primary_tag=primary_tag,
+                        ref_tag=ref0,
+                        extra_prompt=tr_p0,
+                        global_edit_prompt=global_edit_text,
+                        concise=concise_tryon,
+                    )
+            elif tr_p0:
+                if is_ta:
+                    return build_text_turnaround_tryon_prompt(
+                        primary_tag=primary_tag,
+                        edit_instruction=tr_p0,
+                        panel_count=int(ta_info.get("panel_count", 3) or 3),
+                        has_closeup=bool(ta_info.get("has_closeup", False)),
+                        global_edit_prompt=global_edit_text,
+                        concise=concise_tryon,
+                    )
+                if len(vis_bbs_edit) == 1:
+                    return build_text_tryon_prompt(
+                        primary_tag=primary_tag,
+                        edit_instruction=tr_p0,
+                        global_edit_prompt=global_edit_text,
+                        concise=concise_tryon,
+                    )
 
     if bbox_lines:
         n_reg = len(bbox_lines)
@@ -1530,12 +1684,15 @@ def preclear_remove_crop_rgb(
     cw: int,
     ch: int,
 ) -> np.ndarray:
-    """Physically erase the target BBox interior via seam-free row/Telea background pre-fill
-    before sending a Remove crop to MiniMax-H3 / FLUX 3 so the diffusion model cannot copy
-    the removed object or a sharp Telea seam edge back from <image1>."""
+    """Anisotropic structure-tensor harmonic pre-clear for Remove crops:
+    1) On the outer clean ring (after 2px exterior erode), compute Sobel structure tensor (E[Gx^2], E[Gy^2])
+       and tangential conductivities wx=(E[Gy^2]+50)^1.4, wy=(E[Gx^2]+50)^1.4 (ratio clamped to [1/24, 24], wx+wy=1).
+    2) Build 1D boundary chord initial field (wx*H + wy*V) and relax over ROI with 24 anisotropic Laplace iterations.
+    3) Transfer subtle micro-grain calibrated to the outer clean ring's high-frequency standard deviation."""
     crop_h, crop_w = crop_rgb_u8.shape[:2]
     if crop_h < 8 or crop_w < 8:
         return crop_rgb_u8
+
     mask_u8 = np.zeros((crop_h, crop_w), dtype=np.uint8)
     for it in (cluster_items or []):
         bb = it["bb"]
@@ -1548,46 +1705,147 @@ def preclear_remove_crop_rgb(
     if int(mask_u8.max()) == 0:
         return crop_rgb_u8
 
-    # Dilate mask slightly (4-7px) to clear tight subject edges/fur/stand tips;
-    # NEVER unmask borders that the BBox touches (e.g. bottom edge of a guitar stand),
-    # otherwise Telea smears the unmasked 2px stand/object upward into the erased area!
     ys_m, xs_m = np.where(mask_u8 > 0)
     min_dim = min(int(ys_m.max() - ys_m.min() + 1), int(xs_m.max() - xs_m.min() + 1))
-    dil_r = max(4, min(8, int(round(min_dim * 0.028))))
+    dil_r = max(3, min(7, int(round(min_dim * 0.025))))
     k_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r * 2 + 1, dil_r * 2 + 1))
     mask_dil = cv2.dilate(mask_u8, k_d, iterations=1)
 
-    # Pad with replicated border so Telea works cleanly even when mask_dil touches crop edges
-    pad = 8
-    bgr_pad = cv2.copyMakeBorder(
-        cv2.cvtColor(crop_rgb_u8, cv2.COLOR_RGB2BGR),
-        pad, pad, pad, pad,
-        borderType=cv2.BORDER_REPLICATE,
-    )
-    mask_pad = cv2.copyMakeBorder(mask_dil, pad, pad, pad, pad, borderType=cv2.BORDER_CONSTANT, value=0)
-    # Also mark padded strips adjacent to masked crop edges so Telea doesn't sample replicated object pixels
-    if np.any(mask_dil[0, :] > 0):
-        mask_pad[:pad, pad:pad + crop_w] = np.where(mask_dil[0:1, :] > 0, 255, 0)
-    if np.any(mask_dil[-1, :] > 0):
-        mask_pad[pad + crop_h:, pad:pad + crop_w] = np.where(mask_dil[-1:, :] > 0, 255, 0)
-    if np.any(mask_dil[:, 0] > 0):
-        mask_pad[pad:pad + crop_h, :pad] = np.where(mask_dil[:, 0:1] > 0, 255, 0)
-    if np.any(mask_dil[:, -1] > 0):
-        mask_pad[pad:pad + crop_h, pad + crop_w:] = np.where(mask_dil[:, -1:] > 0, 255, 0)
+    # Erode exterior by 2px (preserving unmasked crop borders) so Sobel ring & chord endpoints never touch subject edges
+    ext_u8 = np.where(mask_dil > 0, 0, 255).astype(np.uint8)
+    k_e2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    clean_ext_u8 = cv2.erode(ext_u8, k_e2, iterations=1, borderType=cv2.BORDER_REPLICATE)
+    clean_ext = clean_ext_u8 > 0
+    if int(clean_ext.sum()) < 16:
+        clean_ext = ext_u8 > 0
+    if int(clean_ext.sum()) == 0:
+        return crop_rgb_u8
 
-    rad = max(7, min(15, int(round(min(crop_w, crop_h) * 0.035))))
-    inp_pad = cv2.inpaint(bgr_pad, mask_pad, rad, cv2.INPAINT_TELEA)
-    inp_rgb = cv2.cvtColor(inp_pad[pad:pad + crop_h, pad:pad + crop_w], cv2.COLOR_BGR2RGB).astype(np.float32)
+    roi = ~clean_ext
+    img_f = crop_rgb_u8.astype(np.float32)
 
-    # Smooth Telea's internal streaks and hard rectangular boundary seam so MiniMax-H3 never
-    # mistakes a sharp Telea border for a vertical wall/mirror/pillar edge!
-    sig_sm = max(4.0, min(14.0, float(min_dim) * 0.045))
-    inp_smooth = cv2.GaussianBlur(inp_rgb, (0, 0), sig_sm, borderType=cv2.BORDER_REPLICATE)
-    m_f = (mask_dil > 0).astype(np.float32)
-    m_soft = cv2.GaussianBlur(m_f, (0, 0), max(3.0, sig_sm * 0.65), borderType=cv2.BORDER_REPLICATE)
-    m_soft = np.clip(np.maximum(m_soft, m_f * 0.85), 0.0, 1.0)[:, :, None]
-    out_f = inp_smooth * m_soft + crop_rgb_u8.astype(np.float32) * (1.0 - m_soft)
-    return np.clip(np.round(out_f), 0, 255).astype(np.uint8)
+    # Outer clean ring outside 2px-eroded exterior
+    ring_w = max(10, min(28, int(round(min_dim * 0.14))))
+    k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_w * 2 + 1, ring_w * 2 + 1))
+    ring_zone = cv2.dilate((mask_dil > 0).astype(np.uint8) * 255, k_ring, iterations=1) > 0
+    clean_ring = ring_zone & clean_ext
+    if int(clean_ring.sum()) < 24:
+        clean_ring = clean_ext
+
+    # Sobel structure tensor (E[Gx^2], E[Gy^2]) on luminance over clean_ring
+    lum = 0.299 * img_f[:, :, 0] + 0.587 * img_f[:, :, 1] + 0.114 * img_f[:, :, 2]
+    gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE)
+    gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE)
+    e_gx2 = float(np.mean(gx[clean_ring] ** 2))
+    e_gy2 = float(np.mean(gy[clean_ring] ** 2))
+
+    wx_raw = (e_gy2 + 50.0) ** 1.4
+    wy_raw = (e_gx2 + 50.0) ** 1.4
+    ratio = float(np.clip(wx_raw / max(1e-6, wy_raw), 1.0 / 24.0, 24.0))
+    wx = ratio / (1.0 + ratio)
+    wy = 1.0 - wx
+
+    ring_med = np.median(img_f[clean_ring], axis=0).astype(np.float32)
+
+    ys_roi, xs_roi = np.where(roi)
+    ry1, ry2 = int(ys_roi.min()), int(ys_roi.max()) + 1
+    rx1, rx2 = int(xs_roi.min()), int(xs_roi.max()) + 1
+
+    # 1D horizontal boundary chord field H
+    h_chord = img_f.copy()
+    for y in range(ry1, ry2):
+        row_m = roi[y]
+        if not np.any(row_m):
+            continue
+        padded = np.concatenate(([False], row_m, [False]))
+        starts = np.where(padded[1:] & (~padded[:-1]))[0]
+        ends = np.where((~padded[1:]) & padded[:-1])[0]
+        for s, e in zip(starts, ends):
+            span = e - s
+            has_l = s > 0
+            has_r = e < crop_w
+            if has_l and has_r:
+                c_l = img_f[y, s - 1]
+                c_r = img_f[y, e]
+                t = np.linspace(1.0 / (span + 1), float(span) / (span + 1), span, dtype=np.float32)[:, None]
+                h_chord[y, s:e] = (1.0 - t) * c_l + t * c_r
+            elif has_l:
+                h_chord[y, s:e] = img_f[y, s - 1]
+            elif has_r:
+                h_chord[y, s:e] = img_f[y, e]
+            else:
+                h_chord[y, s:e] = ring_med
+
+    # 1D vertical boundary chord field V
+    v_chord = img_f.copy()
+    for x in range(rx1, rx2):
+        col_m = roi[:, x]
+        if not np.any(col_m):
+            continue
+        padded = np.concatenate(([False], col_m, [False]))
+        starts = np.where(padded[1:] & (~padded[:-1]))[0]
+        ends = np.where((~padded[1:]) & padded[:-1])[0]
+        for s, e in zip(starts, ends):
+            span = e - s
+            has_t = s > 0
+            has_b = e < crop_h
+            if has_t and has_b:
+                c_t = img_f[s - 1, x]
+                c_b = img_f[e, x]
+                t = np.linspace(1.0 / (span + 1), float(span) / (span + 1), span, dtype=np.float32)[:, None]
+                v_chord[s:e, x] = (1.0 - t) * c_t + t * c_b
+            elif has_t:
+                v_chord[s:e, x] = img_f[s - 1, x]
+            elif has_b:
+                v_chord[s:e, x] = img_f[e, x]
+            else:
+                v_chord[s:e, x] = ring_med
+
+    # Initial chord blend wx*H + wy*V inside ROI + 24 anisotropic Laplace iterations
+    u = img_f.copy()
+    u[roi] = wx * h_chord[roi] + wy * v_chord[roi]
+
+    sy1 = max(0, ry1 - 1)
+    sy2 = min(crop_h, ry2 + 1)
+    sx1 = max(0, rx1 - 1)
+    sx2 = min(crop_w, rx2 + 1)
+    sub_u = u[sy1:sy2, sx1:sx2].copy()
+    sub_orig = img_f[sy1:sy2, sx1:sx2]
+    sub_roi = roi[sy1:sy2, sx1:sx2]
+    half_wx = 0.5 * wx
+    half_wy = 0.5 * wy
+
+    for _ in range(24):
+        up = np.vstack((sub_u[0:1, :], sub_u[:-1, :]))
+        dn = np.vstack((sub_u[1:, :], sub_u[-1:, :]))
+        lf = np.hstack((sub_u[:, 0:1], sub_u[:, :-1]))
+        rt = np.hstack((sub_u[:, 1:], sub_u[:, -1:]))
+        nxt = half_wx * (lf + rt) + half_wy * (up + dn)
+        sub_u = np.where(sub_roi[:, :, None], nxt, sub_orig)
+
+    # Subtle micro-grain transfer matched to outer clean ring high-frequency std
+    low_f = cv2.GaussianBlur(img_f, (0, 0), 1.15, borderType=cv2.BORDER_REPLICATE)
+    hf_ring = (img_f - low_f)[clean_ring]
+    hf_med = np.median(hf_ring, axis=0)
+    hf_mad_std = 1.4826 * np.median(np.abs(hf_ring - hf_med), axis=0)
+    grain_std = np.clip(hf_mad_std * 0.70, 0.0, 3.50).astype(np.float32)
+
+    if float(np.max(grain_std)) > 0.05:
+        rng_seed = (int(crop_w) * 73856093 ^ int(crop_h) * 19349663 ^ int(img_f[0, 0, 0]) * 83492791) & 0xFFFFFFFF
+        rng = np.random.default_rng(rng_seed)
+        noise = rng.standard_normal((sy2 - sy1, sx2 - sx1, 3)).astype(np.float32)
+        noise = cv2.GaussianBlur(noise, (0, 0), 0.55, borderType=cv2.BORDER_REPLICATE)
+        n_std = np.maximum(1e-4, np.std(noise, axis=(0, 1), keepdims=True))
+        sub_filled = sub_u + (noise / n_std) * grain_std.reshape(1, 1, 3)
+    else:
+        sub_filled = sub_u
+
+    m_sub = sub_roi.astype(np.float32)
+    m_soft = cv2.GaussianBlur(m_sub, (0, 0), 1.8, borderType=cv2.BORDER_REPLICATE)
+    m_soft = np.clip(np.maximum(m_soft, m_sub * 0.92), 0.0, 1.0)[:, :, None]
+    u[sy1:sy2, sx1:sx2] = sub_filled * m_soft + sub_orig * (1.0 - m_soft)
+
+    return np.clip(np.round(u), 0, 255).astype(np.uint8)
 
 
 def compute_crop_work_dims(
@@ -2455,25 +2713,27 @@ def build_edit_cluster_prompt(
 
         if act == "remove":
             rem_t = _maybe_tr(extract_remove_target(raw_p)) if raw_p else ""
+            rem_t_clean = re.sub(r"^(?:the|a|an)\s+", "", rem_t.strip(), flags=re.IGNORECASE).strip() if rem_t else ""
             rel_cx = rx + rw * 0.5
             pos_h = "on the left side of" if rel_cx < 0.42 else ("on the right side of" if rel_cx > 0.58 else "in the center of")
             if precleared_remove:
                 clauses.append(
-                    f"Completely clean and seamlessly reconstruct the blurred erased area {pos_h} {primary_tag} so it becomes "
-                    f"pure continuous natural background (wall, baseboard, floor, desk surface, road, foliage, or sky) "
-                    f"matching the exact neighboring lighting, perspective, and sharp texture, with ZERO leftover smudges, vertical seams, edges, or partial object fragments, "
-                    f"while keeping all surrounding objects unchanged."
+                    f"Completely clean and seamlessly reconstruct the pre-cleared area {pos_h} {primary_tag} so it becomes "
+                    f"a pure continuous natural underlying surface or background (skin, hair, clothing, wall, baseboard, floor, desk surface, road, foliage, or sky) "
+                    f"matching the exact neighboring lighting, perspective, and sharp texture, with ZERO leftover smudges, seams, edges, or partial object fragments, "
+                    f"while keeping all surrounding areas unchanged."
+                )
+            elif rem_t_clean:
+                clauses.append(
+                    f"Remove only the {rem_t_clean} {pos_h} {primary_tag} (along with its cast shadow or attached parts) "
+                    f"and seamlessly reconstruct the continuous natural underlying surface or background behind it "
+                    f"with matching texture and lighting, while keeping everything else in {primary_tag} completely unchanged."
                 )
             else:
-                target_str = (
-                    f"the {rem_t}"
-                    if rem_t
-                    else f"the prominent person, figure, animal, or foreground object {pos_h} {primary_tag}"
-                )
                 clauses.append(
-                    f"Completely erase and remove {target_str} (along with its shadow, reflection, stand, or attached parts) from {primary_tag}, "
-                    f"leaving that entire spot completely empty and seamlessly reconstructing the continuous natural background surface behind it "
-                    f"with matching lighting and texture, while keeping all surrounding objects unchanged."
+                    f"Completely erase and remove the prominent person, figure, animal, or foreground object {pos_h} {primary_tag} "
+                    f"(along with its shadow, reflection, stand, or attached parts), leaving that entire spot completely empty and seamlessly reconstructing "
+                    f"the continuous natural underlying surface or background behind it with matching lighting and texture, while keeping all surrounding areas unchanged."
                 )
 
         elif ref_tag:
@@ -2591,6 +2851,9 @@ def build_edit_cluster_prompt(
                         )
 
         elif act == "replace":
+            if tr_p and is_tryon_bbox(bb, translate_to_en=translate_to_en):
+                clauses.append(build_text_tryon_prompt(primary_tag=primary_tag, edit_instruction=tr_p))
+                continue
             rx1_p = int(round(rx * 100))
             ry1_p = int(round(ry * 100))
             rx2_p = int(round((rx + rw) * 100))

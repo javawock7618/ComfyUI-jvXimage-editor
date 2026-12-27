@@ -487,8 +487,8 @@ def _place_transformed_layer_rgba(
     return full
 
 
-def draw_bboxes_on_pil(base_pil: Image.Image, bboxes: list, inside_label: bool = False) -> Image.Image:
-    """Draw crisp colored bounding boxes and #N tags on a copy of base_pil.
+def draw_bboxes_on_pil(base_pil: Image.Image, bboxes: list, inside_label: bool = False, draw_labels: bool = True) -> Image.Image:
+    """Draw crisp colored bounding boxes (and optional #N tags when draw_labels=True) on a copy of base_pil.
     When inside_label=True, draws the tag strictly INSIDE the top-left of each box so
     the tag never extends above the box top edge or pushes subjects upward."""
     out = base_pil.convert("RGB").copy()
@@ -510,6 +510,8 @@ def draw_bboxes_on_pil(base_pil: Image.Image, bboxes: list, inside_label: bool =
         col = _parse_hex_rgb(bb.get("color") or "#ef4444", (239, 68, 68))
 
         draw.rectangle([x1, y1, x2, y2], outline=col, width=line_w)
+        if not draw_labels:
+            continue
 
         label = str(bb.get("_label") or f"#{idx + 1}")
         try:

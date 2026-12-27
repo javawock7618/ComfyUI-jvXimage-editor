@@ -42,7 +42,7 @@ class MossImageBackend(ImageEditorBackend):
                 default_steps=30,
                 default_draft_steps=8,
                 default_draft_scale=0.25,
-                default_cfg=3.0,
+                default_cfg=4.0,
                 default_sampler="euler",
                 default_scheduler="simple",
                 default_multiple=16,

@@ -1225,7 +1225,7 @@ class jvX_Image_Editor:
                             ch=out_h,
                             auto_expand=auto_expand_bbox,
                             translate_to_en=translate_to_en,
-                            draw_boxes=(draw_boxes_in_crop and not use_preclear),
+                            draw_boxes=(draw_boxes_in_crop and not is_remove_cl),
                             ref_tag_fn=backend.format_ref_tag,
                             direct_mode=True,
                             precleared_remove=use_preclear,
@@ -1240,7 +1240,7 @@ class jvX_Image_Editor:
                             else raw_crop_rgb
                         )
                         c_pil, pad_box_ed = prepare_isotropic_crop_pil(src_rgb_for_model, work_cw, work_ch)
-                        if draw_boxes_in_crop and not use_preclear:
+                        if draw_boxes_in_crop and not is_remove_cl:
                             pl, pt, sw_p, sh_p = pad_box_ed
                             adj_r_bbs = [
                                 {
@@ -1289,8 +1289,8 @@ class jvX_Image_Editor:
                     if gen_resized is None:
                         continue
 
-                    # Safety fallback for targeted Remove: if the model ignored removal (almost zero pixel change inside BBox),
-                    # retry once with OpenCV Telea preclear so Remove never silently no-ops.
+                    # Safety fallback for targeted Remove: retry with structure-tensor preclear ONLY when
+                    # overall mean MAE < 4.5 AND 95th-percentile diff < 12.0 inside the BBox.
                     if is_remove_cl and (not is_blank_remove_cl):
                         core_chk = np.zeros((crop_h, crop_w), dtype=bool)
                         for it_chk in cl["items"]:
@@ -1301,11 +1301,16 @@ class jvX_Image_Editor:
                             ky2 = max(ky1 + 1, min(crop_h, int(round((float(bb_c.get("y", 0.0)) + float(bb_c.get("h", 0.0))) * out_h)) - cy1))
                             core_chk[ky1:ky2, kx1:kx2] = True
                         if int(core_chk.sum()) >= 16:
-                            core_diff = float(np.mean(np.abs(gen_resized[core_chk].astype(np.float32) - raw_crop_rgb[core_chk].astype(np.float32))))
-                            if core_diff < 5.5:
+                            pix_diff = np.mean(
+                                np.abs(gen_resized[core_chk].astype(np.float32) - raw_crop_rgb[core_chk].astype(np.float32)),
+                                axis=-1,
+                            )
+                            core_mae = float(np.mean(pix_diff))
+                            core_p95 = float(np.percentile(pix_diff, 95.0))
+                            if core_mae < 4.5 and core_p95 < 12.0:
                                 print(
-                                    f"[ComfyUI-jvXimage-editor] Targeted Remove had minimal change (MAE={core_diff:.2f}); "
-                                    f"retrying Region {c_idx + 1} with pre-cleared inpaint cue."
+                                    f"[ComfyUI-jvXimage-editor] Targeted Remove had minimal change "
+                                    f"(MAE={core_mae:.2f}, P95={core_p95:.2f}); retrying Region {c_idx + 1} with pre-cleared inpaint cue."
                                 )
                                 gen_retry, p_retry, n_r_refs = _run_crop_pass(use_preclear=True, seed_off=c_idx + 101)
                                 if gen_retry is not None:

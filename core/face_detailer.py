@@ -1,7 +1,7 @@
 import os
-import re
 
 import cv2
+import torch
 import numpy as np
 from PIL import Image
 
@@ -229,7 +229,7 @@ def _detect_faces_opencv(rgb_u8: np.ndarray) -> list:
     if c_alt2 is not None:
         for g_in, sc_bonus in ((gray, 0.72), (gray_eq, 0.66)):
             dets = c_alt2.detectMultiScale(
-                g_in, scaleFactor=1.10, minNeighbors=6, minSize=(min_sz, min_sz)
+                g_in, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)
             )
             _add_dets(dets, sc_bonus)
 
@@ -237,7 +237,7 @@ def _detect_faces_opencv(rgb_u8: np.ndarray) -> list:
     c_def = _load_haar("haarcascade_frontalface_default.xml")
     if c_def is not None:
         dets = c_def.detectMultiScale(
-            gray_eq, scaleFactor=1.12, minNeighbors=7, minSize=(min_sz, min_sz)
+            gray_eq, scaleFactor=1.12, minNeighbors=6, minSize=(min_sz, min_sz)
         )
         _add_dets(dets, 0.58)
 
@@ -246,12 +246,12 @@ def _detect_faces_opencv(rgb_u8: np.ndarray) -> list:
         c_prof = _load_haar("haarcascade_profileface.xml")
         if c_prof is not None:
             dets_p = c_prof.detectMultiScale(
-                gray_eq, scaleFactor=1.10, minNeighbors=6, minSize=(min_sz, min_sz)
+                gray_eq, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)
             )
             _add_dets(dets_p, 0.54)
             gray_flip = cv2.flip(gray_eq, 1)
             dets_pf = c_prof.detectMultiScale(
-                gray_flip, scaleFactor=1.10, minNeighbors=6, minSize=(min_sz, min_sz)
+                gray_flip, scaleFactor=1.10, minNeighbors=5, minSize=(min_sz, min_sz)
             )
             for (x, y, bw, bh) in dets_pf if len(dets_pf) else []:
                 x_orig = dw - (x + bw)
@@ -283,121 +283,7 @@ def detect_faces_rgb(rgb_u8: np.ndarray, conf_thr: float = 0.35):
     return faces, "OpenCV-Haar"
 
 
-_NON_HUMAN_SUBJECT_RE = re.compile(
-    r"(?:レッサーパンダ|パンダ|マーモット|カピバラ|カワウソ|ハムスター|リス|ウサギ|うさぎ|キツネ|きつね|タヌキ|たぬき|"
-    r"クマ|くま|オオカミ|犬|いぬ|猫|ねこ|子犬|子猫|ペンギン|フクロウ|鳥|インコ|アヒル|馬|牛|羊|豚|猿|サル|ゴリラ|"
-    r"ライオン|トラ|ヒョウ|チーター|ゾウ|キリン|シカ|鹿|コアラ|カンガルー|動物|ペット|ぬいぐるみ|マスコット|恐竜|ドラゴン|"
-    r"\bred\s*panda\b|\bpanda\b|\bmarmot\b|\bcapybara\b|\botter\b|\bhamster\b|\bsquirrel\b|\brabbit\b|\bbunny\b|"
-    r"\bfox\b|\braccoon\b|\btanuki\b|\bbear\b|\bwolf\b|\bdog\b|\bpuppy\b|\bcat\b|\bkitten\b|\bpenguin\b|\bowl\b|\bbird\b|"
-    r"\bhorse\b|\bmonkey\b|\blion\b|\btiger\b|\bdeer\b|\bkoala\b|\banimal\b|\bpet\b|\bplush(?:ie)?\b|\bstuffed\b|"
-    r"\bmascot\b|\bcreature\b|\bmonster\b|\bdragon\b|\bpokemon\b|\bfurry\b)",
-    flags=re.IGNORECASE,
-)
-
-_HUMAN_SUBJECT_RE = re.compile(
-    r"(?:人物|女性|男性|少女|少年|女の子|男の子|お姉さん|お兄さん|彼女|彼氏|モデル|アイドル|コスプレ|花嫁|花婿|"
-    r"\bperson\b|\bpeople\b|\bhuman\b|\bwoman\b|\bman\b|\bgirl\b|\bboy\b|\blady\b|\bgentleman\b|"
-    r"\bportrait\b|\bcharacter\b|\bmodel\b|\bcosplay\b|\bbride\b|\bgroom\b)",
-    flags=re.IGNORECASE,
-)
-
-
-def _bbox_indicates_nonhuman(bb: dict) -> bool:
-    if not isinstance(bb, dict) or bb.get("_tryon"):
-        return False
-    raw_txt = f"{bb.get('prompt') or ''} {bb.get('refName') or ''}"
-    text = re.sub(r"[_\-.]+", " ", raw_txt).strip()
-    if not text:
-        return False
-    if _NON_HUMAN_SUBJECT_RE.search(text) and not _HUMAN_SUBJECT_RE.search(text):
-        return True
-    return False
-
-
-def _is_likely_nonhuman_face(
-    rgb_u8: np.ndarray,
-    fx1: int,
-    fy1: int,
-    fx2: int,
-    fy2: int,
-    det_score: float = 1.0,
-) -> tuple:
-    """Visual heuristic guard to reject animal faces (red pandas, dogs, cats, raccoons,
-    marmots, plushies) that occasionally trigger human face detectors, while preserving
-    all genuine human faces across skin tones and lighting conditions.
-    Returns (is_nonhuman: bool, reason: str)."""
-    h, w = rgb_u8.shape[:2]
-    fw = max(1, fx2 - fx1)
-    fh = max(1, fy2 - fy1)
-    face = rgb_u8[max(0, fy1):min(h, fy2), max(0, fx1):min(w, fx2)]
-    if face.size == 0 or face.shape[0] < 12 or face.shape[1] < 12:
-        return False, ""
-
-    fh_c, fw_c = face.shape[:2]
-
-    # 1) Human skin-tone fraction in YCrCb (covers pale, medium, tan, and deep human skin tones)
-    ycrcb = cv2.cvtColor(face, cv2.COLOR_RGB2YCrCb)
-    y_ch = ycrcb[:, :, 0]
-    cr = ycrcb[:, :, 1]
-    cb = ycrcb[:, :, 2]
-    yy, xx = np.mgrid[0:fh_c, 0:fw_c].astype(np.float32)
-    in_ell = (((xx - fw_c * 0.5) / max(1.0, fw_c * 0.44)) ** 2 + ((yy - fh_c * 0.5) / max(1.0, fh_c * 0.44)) ** 2) <= 1.0
-    skin_mask = (y_ch > 30) & (cr >= 128) & (cr <= 178) & (cb >= 74) & (cb <= 132)
-    skin_frac = float(np.mean(skin_mask[in_ell])) if np.any(in_ell) else 0.0
-
-    # 2) Compact dark animal nose button in center snout zone (y=48%..72%, x=36%..64%)
-    #    contrasted sharply against bright white/pale muzzle cheeks (red panda, dog, cat, raccoon, fox)
-    hsv_f = cv2.cvtColor(face, cv2.COLOR_RGB2HSV)
-    v_ch = hsv_f[:, :, 2].astype(np.float32)
-    ny0, ny1 = int(fh_c * 0.48), max(int(fh_c * 0.48) + 2, int(fh_c * 0.72))
-    nx0, nx1 = int(fw_c * 0.36), max(int(fw_c * 0.36) + 2, int(fw_c * 0.64))
-    nose_v = v_ch[ny0:ny1, nx0:nx1]
-    has_animal_nose = False
-    if nose_v.size >= 9:
-        dark_nose_frac = float(np.mean(nose_v < 46.0))
-        nose_p10 = float(np.percentile(nose_v, 10))
-        my0, my1 = int(fh_c * 0.38), int(fh_c * 0.78)
-        mx0, mx1 = int(fw_c * 0.14), int(fw_c * 0.86)
-        muzzle_v = v_ch[my0:my1, mx0:mx1]
-        muzzle_p75 = float(np.percentile(muzzle_v, 75)) if muzzle_v.size >= 9 else 0.0
-        if 0.025 <= dark_nose_frac <= 0.35 and nose_p10 < 44.0 and (muzzle_p75 - nose_p10) >= 95.0:
-            has_animal_nose = True
-
-    # 3) Outer head/collar fur signature (e.g. bright orange/rust fur + pitch-black fur chest or white fur ears)
-    pad_x = int(round(fw * 0.45))
-    pad_y = int(round(fh * 0.45))
-    ox1, oy1 = max(0, fx1 - pad_x), max(0, fy1 - pad_y)
-    ox2, oy2 = min(w, fx2 + pad_x), min(h, fy2 + pad_y)
-    outer = rgb_u8[oy1:oy2, ox1:ox2]
-    has_fur_ring = False
-    if outer.size > 0:
-        oh, _ow = outer.shape[:2]
-        hsv_o = cv2.cvtColor(outer, cv2.COLOR_RGB2HSV)
-        ho = hsv_o[:, :, 0]
-        so = hsv_o[:, :, 1]
-        vo = hsv_o[:, :, 2]
-        orange_fur_frac = float(np.mean((ho >= 4) & (ho <= 24) & (so >= 105) & (vo >= 60)))
-        white_fur_frac = float(np.mean((so <= 36) & (vo >= 200)))
-        below = outer[min(oh - 1, max(0, fy2 - oy1)):oh, :]
-        black_chest_frac = float(np.mean(below.max(axis=2) < 42)) if below.size >= 30 else 0.0
-        if (orange_fur_frac >= 0.14 and (white_fur_frac >= 0.10 or black_chest_frac >= 0.25)):
-            has_fur_ring = True
-
-    if has_animal_nose and (has_fur_ring or det_score < 0.78):
-        return True, f"animal_nose+fur(sc={det_score:.2f})"
-    if has_fur_ring and det_score < 0.72:
-        return True, f"animal_fur_ring(sc={det_score:.2f})"
-    if det_score < 0.64 and skin_frac < 0.14:
-        return True, f"low_conf_non_skin(sc={det_score:.2f}, skin={skin_frac:.2f})"
-    return False, ""
-
-
-def _tensor_to_rgb_u8(ref_t) -> np.ndarray:
-    arr = ref_t[0].detach().cpu().numpy() if hasattr(ref_t, "detach") else np.asarray(ref_t[0])
-    return np.clip(np.round(arr[:, :, :3] * 255.0), 0, 255).astype(np.uint8)
-
-
-def _find_matching_bbox(
+def _find_matching_bbox_ref(
     fx1: int,
     fy1: int,
     fx2: int,
@@ -405,10 +291,11 @@ def _find_matching_bbox(
     img_w: int,
     img_h: int,
     bboxes: list,
+    bbox_ref_tensors: dict,
 ):
-    """Find the smallest visible non-remove BBox whose area contains (or tightly overlaps)
-    the detected face center. Returns (bb_dict, bb_key) or (None, '')."""
-    if not bboxes:
+    """If the detected face center lies inside (or tightly overlaps) a visible non-remove BBox
+    that has an attached reference image, return (ref_tensor, bbox_prompt_str)."""
+    if not bboxes or not bbox_ref_tensors:
         return None, ""
     fcx = (fx1 + fx2) * 0.5 / float(max(1, img_w))
     fcy = (fy1 + fy2) * 0.5 / float(max(1, img_h))
@@ -421,19 +308,24 @@ def _find_matching_bbox(
         act = str(bb.get("action") or "edit").strip().lower()
         if act in ("remove", "delete", "del"):
             continue
+        bb_key = bb.get("id") or f"idx_{idx}"
+        ref_t = bbox_ref_tensors.get(bb_key)
+        if ref_t is None:
+            continue
         bx1 = float(bb.get("x", 0.0))
         by1 = float(bb.get("y", 0.0))
         bw = float(bb.get("w", 0.0))
         bh = float(bb.get("h", 0.0))
         bx2 = bx1 + bw
         by2 = by1 + bh
+        # Small 4% tolerance around BBox edges in case head shifts slightly outside box top
         pad_x = max(0.02, bw * 0.12)
         pad_y = max(0.02, bh * 0.12)
         if (bx1 - pad_x) <= fcx <= (bx2 + pad_x) and (by1 - pad_y) <= fcy <= (by2 + pad_y):
             area = bw * bh
             if area < best_area:
                 best_area = area
-                best = (bb, bb.get("id") or f"idx_{idx}")
+                best = (ref_t, str(bb.get("prompt") or "").strip())
     return best if best is not None else (None, "")
 
 
@@ -563,7 +455,8 @@ def run_face_detailer(
     max_face_pct = max(5, min(65, int(round(float(fc.get("maxFacePct", 18) or 18)))))
     max_faces = max(1, min(8, int(round(float(fc.get("maxFaces", 4) or 4)))))
     use_bbox_ref = bool(fc.get("useBBoxRef", True))
-    conf_thr = max(0.25, min(0.90, float(fc.get("confidence", 0.50) or 0.50)))
+    fd_denoise = max(0.10, min(1.0, float(fc.get("denoise", 0.45) if fc.get("denoise") is not None else 0.45)))
+    conf_thr = max(0.15, min(0.85, float(fc.get("confidence", 0.35) or 0.35)))
 
     rgb_u8 = np.asarray(pil_img.convert("RGB"), dtype=np.uint8).copy()
     img_h, img_w = rgb_u8.shape[:2]
@@ -573,58 +466,15 @@ def run_face_detailer(
     if not faces:
         return pil_img, ""
 
-    # Filter faces by size threshold AND reject non-human / animal false positives
+    # Filter faces by size threshold (model-agnostic)
     size_cap_ratio = max_face_pct / 100.0
-    ref_human_face_cache = {}
     targets = []
     for (fx1, fy1, fx2, fy2, sc) in faces:
         fw = fx2 - fx1
         fh = fy2 - fy1
         face_ratio = max(fw, fh) / short_side
-        if face_ratio > size_cap_ratio:
-            continue
-
-        matched_bb, matched_key = _find_matching_bbox(fx1, fy1, fx2, fy2, img_w, img_h, bboxes)
-        # Gate A: Explicit animal/non-human BBox prompt or reference filename
-        if matched_bb is not None and _bbox_indicates_nonhuman(matched_bb):
-            print(f"[ComfyUI-jvXimage-editor] Face Detailer skipped non-human BBox ({matched_bb.get('refName') or matched_bb.get('prompt')})")
-            continue
-
-        # Gate B: High-res BBox Ref image verification (for non-TryOn BBoxes with an attached Ref,
-        # if the Ref image itself has NO confident human face, the subject is an animal/object -> skip!)
-        matched_ref_t = None
-        if matched_bb is not None and bbox_ref_tensors and (not matched_bb.get("_tryon")):
-            cand_ref_t = bbox_ref_tensors.get(matched_key)
-            if cand_ref_t is not None:
-                if matched_key not in ref_human_face_cache:
-                    try:
-                        ref_rgb = _tensor_to_rgb_u8(cand_ref_t)
-                        r_faces, _ = detect_faces_rgb(ref_rgb, conf_thr=0.58)
-                        has_real_human = False
-                        for (rx1, ry1, rx2, ry2, rsc) in r_faces:
-                            is_nh_r, _ = _is_likely_nonhuman_face(ref_rgb, rx1, ry1, rx2, ry2, det_score=rsc)
-                            if not is_nh_r:
-                                has_real_human = True
-                                break
-                        ref_human_face_cache[matched_key] = has_real_human
-                    except Exception:
-                        ref_human_face_cache[matched_key] = True
-                if not ref_human_face_cache[matched_key]:
-                    print(
-                        f"[ComfyUI-jvXimage-editor] Face Detailer skipped face inside BBox '{matched_bb.get('refName') or matched_key}' "
-                        f"(attached Ref image has no confident human face — animal/object guard)"
-                    )
-                    continue
-                matched_ref_t = cand_ref_t if use_bbox_ref else None
-
-        # Gate C: Visual non-human / animal-face guard on the detected face crop itself (works even without BBox)
-        is_nh, nh_reason = _is_likely_nonhuman_face(rgb_u8, fx1, fy1, fx2, fy2, det_score=sc)
-        if is_nh:
-            print(f"[ComfyUI-jvXimage-editor] Face Detailer skipped likely non-human face ({nh_reason})")
-            continue
-
-        bb_prompt_str = str(matched_bb.get("prompt") or "").strip() if matched_bb is not None else ""
-        targets.append((fx1, fy1, fx2, fy2, sc, fw * fh, matched_ref_t, bb_prompt_str))
+        if face_ratio <= size_cap_ratio:
+            targets.append((fx1, fy1, fx2, fy2, sc, fw * fh))
 
     if not targets:
         return pil_img, ""
@@ -636,8 +486,70 @@ def run_face_detailer(
     primary_tag = backend.format_ref_tag(1)
     ref_tag = backend.format_ref_tag(2)
     work_mult = max(16, int(caps.default_multiple))
+    if caps.backend_id == "moss_image" and int(steps) < 12:
+        print(f"[ComfyUI-jvXimage-editor] Face Detailer skipped on MOSS-Image (steps={steps} < 12).")
+        return pil_img, ""
     work_size = snap_dim(max(768, min(1024, int(caps.min_crop_long or 768))), work_mult, 512, 1024)
-    fd_steps = max(2, int(round(float(steps) * 0.5)))
+    if fd_denoise < 0.995:
+        fd_steps = (
+            max(10, int(round(float(steps) * 0.75)))
+            if caps.backend_id == "moss_image"
+            else max(4, int(round(float(steps) * 0.75)))
+        )
+    else:
+        fd_steps = (
+            max(10, int(round(float(steps) * 0.65)))
+            if caps.backend_id == "moss_image"
+            else max(2, int(round(float(steps) * 0.5)))
+        )
+
+    def _encode_crop_img2img_latent(crop_t, base_lat_dict):
+        """Encode the work_size-aligned face crop through backend.vae so low denoise (< 1.0) refines
+        the existing face instead of denoising from an empty zero latent."""
+        vae = getattr(backend, "vae", None)
+        if vae is None or not isinstance(base_lat_dict, dict) or "samples" not in base_lat_dict:
+            return None
+        ref_samples = base_lat_dict["samples"]
+        if not isinstance(ref_samples, torch.Tensor):
+            return None
+        try:
+            rgb = crop_t[:, :, :, :3]
+            if rgb.ndim == 4 and (int(rgb.shape[1]) != int(work_size) or int(rgb.shape[2]) != int(work_size)):
+                interp_mode = "area" if (int(rgb.shape[1]) > int(work_size) or int(rgb.shape[2]) > int(work_size)) else "bilinear"
+                kw_i = {"align_corners": False} if interp_mode == "bilinear" else {}
+                rgb = torch.nn.functional.interpolate(
+                    rgb.movedim(-1, 1),
+                    size=(int(work_size), int(work_size)),
+                    mode=interp_mode,
+                    **kw_i,
+                ).movedim(1, -1).contiguous()
+            enc = vae.encode(rgb)
+            if isinstance(enc, (tuple, list)):
+                enc = enc[0]
+            if not isinstance(enc, torch.Tensor):
+                return None
+            # Match 4D vs 5D latent dimensionality (e.g. MiniMax-H3 5D [B, C, 1, H, W])
+            if ref_samples.ndim == 5 and enc.ndim == 4:
+                enc = enc.unsqueeze(2)
+            elif ref_samples.ndim == 4 and enc.ndim == 5 and int(enc.shape[2]) == 1:
+                enc = enc.squeeze(2)
+            if enc.ndim != ref_samples.ndim or int(enc.shape[1]) != int(ref_samples.shape[1]):
+                return None
+            if int(enc.shape[-2]) != int(ref_samples.shape[-2]) or int(enc.shape[-1]) != int(ref_samples.shape[-1]):
+                if enc.ndim == 4:
+                    enc = torch.nn.functional.interpolate(
+                        enc,
+                        size=(int(ref_samples.shape[-2]), int(ref_samples.shape[-1])),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                else:
+                    return None
+            enc = enc.to(device=ref_samples.device, dtype=ref_samples.dtype).contiguous()
+            return {**base_lat_dict, "samples": enc}
+        except Exception as enc_err:
+            print(f"[ComfyUI-jvXimage-editor] Face Detailer img2img VAE encode skipped: {enc_err}")
+            return None
 
     g_clean = str(global_prompt_text or "").strip()
     if g_clean and contains_non_ascii(g_clean):
@@ -646,8 +558,9 @@ def run_face_detailer(
     working_rgb = rgb_u8
     enhanced_count = 0
     detail_notes = []
+    used_denoises = []
 
-    for f_idx, (fx1, fy1, fx2, fy2, sc, _area, ref_t, bb_prompt) in enumerate(targets):
+    for f_idx, (fx1, fy1, fx2, fy2, sc, _area) in enumerate(targets):
         emit_editor_status(
             unique_id,
             f"[{caps.display_name}] Face Detailer {f_idx + 1}/{len(targets)}",
@@ -673,7 +586,11 @@ def run_face_detailer(
         env_bits = [b for b in (g_clean.rstrip("."), amb_cue.rstrip(".")) if b]
         env_clause = f" Match the exact scene lighting and color cast ({'; '.join(env_bits)})." if env_bits else ""
 
-        # ref_t and bb_prompt already resolved and verified above
+        ref_t, bb_prompt = (
+            _find_matching_bbox_ref(fx1, fy1, fx2, fy2, img_w, img_h, bboxes, bbox_ref_tensors)
+            if use_bbox_ref
+            else (None, "")
+        )
         expr_clause = ""
         if bb_prompt:
             bp_en = translate_to_english(bb_prompt) if contains_non_ascii(bb_prompt) else bb_prompt
@@ -682,32 +599,59 @@ def run_face_detailer(
 
         if ref_t is not None:
             fd_prompt = (
-                f"Enhance and restore the face in {primary_tag} with crisp, natural, photorealistic detail "
-                f"(clear eyes, eyebrows, nose, lips, and realistic skin texture) matching the exact facial identity "
-                f"and hairstyle of the person in {ref_tag}.{expr_clause} "
-                f"Strictly keep the exact head position, head angle, scale, clothing, hair silhouette, and background of {primary_tag} unchanged.{env_clause}"
+                f"Subtly sharpen and refine the existing face in {primary_tag} with natural photorealistic detail "
+                f"matching the facial identity and hairstyle of the person in {ref_tag}.{expr_clause} "
+                f"Strictly preserve the exact head position, head orientation (front, 3/4, or side profile — NEVER turn a profile face toward the camera), "
+                f"scale, clothing, hair silhouette, and background of {primary_tag} unchanged.{env_clause}"
             )
         else:
             fd_prompt = (
-                f"Enhance and restore the face in {primary_tag} with crisp, natural, photorealistic detail "
-                f"(clear eyes, eyelashes, eyebrows, nose, lips, and natural skin texture).{expr_clause} "
-                f"Strictly keep the exact person identity, head position, angle, expression, hairstyle, clothing, and background of {primary_tag} unchanged.{env_clause}"
+                f"Subtly sharpen and refine the existing face in {primary_tag} with natural photorealistic skin and facial detail.{expr_clause} "
+                f"Strictly preserve the exact person identity, head position, head orientation (front, 3/4, or side profile — NEVER turn a profile face toward the camera), "
+                f"expression, hairstyle, clothing, and background of {primary_tag} unchanged.{env_clause}"
             )
 
         crop_pil, pad_box = prepare_isotropic_crop_pil(raw_crop, work_size, work_size)
-        img_list = [pil_to_tensor(crop_pil)]
+        if crop_pil.size != (int(work_size), int(work_size)):
+            crop_pil = crop_pil.resize((int(work_size), int(work_size)), Image.Resampling.LANCZOS)
+        crop_tensor = pil_to_tensor(crop_pil)
+        if crop_tensor.ndim == 4 and (int(crop_tensor.shape[1]) != int(work_size) or int(crop_tensor.shape[2]) != int(work_size)):
+            interp_m = "area" if (int(crop_tensor.shape[1]) > int(work_size) or int(crop_tensor.shape[2]) > int(work_size)) else "bilinear"
+            kw_m = {"align_corners": False} if interp_m == "bilinear" else {}
+            crop_tensor = torch.nn.functional.interpolate(
+                crop_tensor.movedim(-1, 1),
+                size=(int(work_size), int(work_size)),
+                mode=interp_m,
+                **kw_m,
+            ).movedim(1, -1).contiguous()
+        img_list = [crop_tensor]
         if ref_t is not None:
             img_list.append(ref_t)
 
         try:
-            fd_pos, fd_neg, fd_lat = backend.encode(
-                prompt=fd_prompt,
-                negative_prompt=negative_prompt,
-                target_w=work_size,
-                target_h=work_size,
-                enc_resolution=work_size,
-                image_list=img_list,
-            )
+            prev_skip_mp = getattr(backend, "_skip_magic_prompt", False)
+            if hasattr(backend, "_skip_magic_prompt"):
+                backend._skip_magic_prompt = True
+            try:
+                fd_pos, fd_neg, fd_lat = backend.encode(
+                    prompt=fd_prompt,
+                    negative_prompt=negative_prompt,
+                    target_w=work_size,
+                    target_h=work_size,
+                    enc_resolution=work_size,
+                    image_list=img_list,
+                )
+            finally:
+                if hasattr(backend, "_skip_magic_prompt"):
+                    backend._skip_magic_prompt = prev_skip_mp
+
+            use_denoise = fd_denoise
+            if fd_denoise < 0.995:
+                img2img_lat = _encode_crop_img2img_latent(crop_tensor, fd_lat)
+                if img2img_lat is not None:
+                    fd_lat = img2img_lat
+                else:
+                    use_denoise = 1.0
             _, gen_pil, _, _ = backend.sample_and_decode(
                 positive=fd_pos,
                 negative=fd_neg,
@@ -720,7 +664,7 @@ def run_face_detailer(
                 cfg=cfg,
                 sampler_name=sampler_name,
                 scheduler=scheduler,
-                denoise=1.0,
+                denoise=use_denoise,
                 preview_mode=preview_mode,
             )
             gen_u8 = unpad_isotropic_crop_to_u8(gen_pil, pad_box, crop_w, crop_h, work_size, work_size)
@@ -737,6 +681,7 @@ def run_face_detailer(
                 cy2=cy2,
             )
             enhanced_count += 1
+            used_denoises.append(float(use_denoise))
             detail_notes.append(f"face#{f_idx + 1}({fw}x{fh}px{'+ref' if ref_t is not None else ''})")
         except Exception as e:
             print(f"[ComfyUI-jvXimage-editor] Face Detailer skipped face #{f_idx + 1}: {e}")
@@ -744,6 +689,9 @@ def run_face_detailer(
     if enhanced_count == 0:
         return pil_img, ""
 
-    summary = f"[Face Detailer ({det_label}, {fd_steps} steps) • enhanced {enhanced_count} face(s): {', '.join(detail_notes)}]"
+    d_min = min(used_denoises) if used_denoises else fd_denoise
+    d_max = max(used_denoises) if used_denoises else fd_denoise
+    denoise_str = f"{d_max:.2f}" if abs(d_max - d_min) < 1e-4 else f"{d_min:.2f}..{d_max:.2f}"
+    summary = f"[Face Detailer ({det_label}, {fd_steps} steps, denoise={denoise_str}) • enhanced {enhanced_count} face(s): {', '.join(detail_notes)}]"
     print(f"[ComfyUI-jvXimage-editor] {summary}")
     return Image.fromarray(working_rgb, mode="RGB"), summary

@@ -1,5 +1,3 @@
-import random
-
 import torch
 
 from ..core.sampler import sample_and_decode_latent
@@ -20,12 +18,10 @@ class Ideogram46Backend(ImageEditorBackend):
     """Backend adapter for Ideogram 4.6 dev (ComfyUI v0.48.0+ native support).
     - 9.3B Lumina2/NextDiT single-stream DiT with Qwen3-VL-8B (`type: ideogram4`) + FLUX.2 VAE.
     - CFG-free 12-step flow matching using Ideogram4Scheduler (mu=1.25, std=2.25, alpha=0.25).
-    - Follows official ComfyUI workflow (`image_ideogram_4_6_image_edit.json`):
-      * `Ideogram46MagicPrompt` on a CLIP-only LoRA clone (`images.image1..`, `width`, `height`,
-        `max_length=8192`, `temperature=0.7`, `top_k=20`, `top_p=0.8`), encoded verbatim with clean CLIP.
-      * 32px-grid snapping for every reference image (`image 1 .. image 5`), encoded via
-        `ReferenceMultiLatent` (with `ReferenceLatent` + `EmptyFlux2LatentImage` fallback).
-      * Optional `Ideogram46Snapback` (auto-bypassed during 3D Camera Angle viewpoint changes)."""
+    - Supports up to 5 reference images (image 1 .. image 5) via ReferenceLatent,
+      optional MagicPrompt LoRA expansion (Ideogram46MagicPrompt on a CLIP-only LoRA clone,
+      then encoded with the clean LoRA-free CLIP), H3-equivalent 360-deg Camera Angle,
+      and optional Ideogram46Snapback."""
 
     def __init__(
         self,
@@ -77,6 +73,7 @@ class Ideogram46Backend(ImageEditorBackend):
         self.use_snapback = bool(use_snapback)
         self._last_primary_tensor = None
         self._cached_magic_prompt_state = None
+        self._skip_magic_prompt = False
         self.last_expanded_prompt = ""
 
     def format_ref_tag(self, idx_1based: int) -> str:
@@ -92,54 +89,38 @@ class Ideogram46Backend(ImageEditorBackend):
             )
         return self._cached_magic_prompt_state
 
-    def expand_magic_prompt(
-        self,
-        prompt: str,
-        imgs: list,
-        target_w: int,
-        target_h: int,
-        seed=None,
-    ):
-        """Run native `Ideogram46MagicPrompt` on the CLIP-only LoRA clone.
-        Matches official `image_ideogram_4_6_image_edit.json` inputs (`image1..`, `width`, `height`,
-        `max_length=8192`, `temperature=0.7`, `top_k=20`, `top_p=0.8`).
-        Returns (expanded_or_src_str, did_expand: bool)."""
+    def _maybe_expand_magic_prompt(self, prompt: str, imgs: list, target_w: int, target_h: int) -> str:
         src = str(prompt or "").strip()
         self.last_expanded_prompt = ""
-        if not src:
-            return src, False
-        # Already a structured JSON caption — pass verbatim without re-expanding
+        if not src or getattr(self, "_skip_magic_prompt", False):
+            return src
+        # Already a structured JSON caption — skip expansion
         if src.startswith("{") and src.endswith("}"):
-            return src, False
+            return src
         if not has_comfy_node("Ideogram46MagicPrompt"):
-            return src, False
+            return src
 
         mp_clip, mp_active, mp_label = self.get_magic_prompt_clip_and_state()
         if not mp_active or mp_clip is None:
-            return src, False
+            return src
 
-        # Official Autogrow slot names in ComfyUI Ideogram46MagicPrompt: image1, image2, ...
         images_dict = {}
         for idx, img_t in enumerate(imgs or []):
             if img_t is not None:
-                images_dict[f"image{idx + 1}"] = img_t
+                images_dict[f"image_{idx + 1}"] = img_t
 
-        mp_seed = (
-            int(seed) & 0x7FFFFFFF
-            if seed is not None
-            else random.randint(1, 0x7FFFFFFF)
-        )
         base_kw = {
             "clip": mp_clip,
             "prompt": src,
-            "seed": mp_seed,
-            "max_length": 8192,
+            "seed": 0,
+            "max_length": 2048,
             "temperature": 0.7,
             "top_k": 20,
             "top_p": 0.8,
-            "width": int(target_w),
-            "height": int(target_h),
         }
+        if not images_dict:
+            base_kw["width"] = int(target_w)
+            base_kw["height"] = int(target_h)
 
         strict_kw = dict(base_kw)
         if images_dict:
@@ -156,51 +137,17 @@ class Ideogram46Backend(ImageEditorBackend):
             if res and isinstance(res[0], str) and res[0].strip():
                 expanded = res[0].strip()
                 self.last_expanded_prompt = expanded
-                print(
-                    f"[ComfyUI-jvXimage-editor] Ideogram46MagicPrompt expanded "
-                    f"({mp_label}, seed={mp_seed}, {len(expanded)} chars)"
-                )
-                return expanded, True
+                print(f"[ComfyUI-jvXimage-editor] Ideogram46MagicPrompt expanded ({mp_label}, {len(expanded)} chars)")
+                return expanded
         except Exception as e:
             print(f"[ComfyUI-jvXimage-editor] Ideogram46MagicPrompt skipped ({e}); using raw prompt.")
-        return src, False
-
-    def _maybe_expand_magic_prompt(self, prompt: str, imgs: list, target_w: int, target_h: int) -> str:
-        expanded, _ = self.expand_magic_prompt(prompt, imgs, target_w, target_h)
-        return expanded
+        return src
 
     def _encode_text(self, text: str):
         if has_comfy_node("CLIPTextEncode"):
             return invoke_comfy_node("CLIPTextEncode", clip=self.clip, text=text or "")[0]
         tokens = self.clip.tokenize(text or "")
         return self.clip.encode_from_tokens_scheduled(tokens)
-
-    def _prepare_32px_ref_tensors(self, imgs: list, target_w: int, target_h: int) -> list:
-        """Stretch every reference image onto the 32px grid (no crop), per official Ideogram 4.6 guide."""
-        prepared = []
-        max_ref_edge = max(1024, max(int(target_w), int(target_h)))
-        for img_i, img_t in enumerate(imgs or []):
-            rgb = img_t[:, :, :, :3]
-            if rgb.ndim == 4:
-                rh_in, rw_in = int(rgb.shape[1]), int(rgb.shape[2])
-                if img_i == 0:
-                    nh_r, nw_r = int(target_h), int(target_w)
-                else:
-                    if max(rh_in, rw_in) > max_ref_edge:
-                        sc_r = float(max_ref_edge) / float(max(rh_in, rw_in))
-                        nh_r = max(64, int(round((rh_in * sc_r) / 32.0)) * 32)
-                        nw_r = max(64, int(round((rw_in * sc_r) / 32.0)) * 32)
-                    else:
-                        nh_r = max(64, int(round(rh_in / 32.0)) * 32)
-                        nw_r = max(64, int(round(rw_in / 32.0)) * 32)
-                if rh_in != nh_r or rw_in != nw_r:
-                    interp_mode = "area" if (rh_in > nh_r or rw_in > nw_r) else "bilinear"
-                    kw_i = {"align_corners": False} if interp_mode == "bilinear" else {}
-                    rgb = torch.nn.functional.interpolate(
-                        rgb.movedim(-1, 1), size=(nh_r, nw_r), mode=interp_mode, **kw_i
-                    ).movedim(1, -1).contiguous()
-            prepared.append(rgb)
-        return prepared
 
     def encode(
         self,
@@ -217,54 +164,48 @@ class Ideogram46Backend(ImageEditorBackend):
         # 1) Optional MagicPrompt JSON expansion using CLIP-only LoRA clone
         eff_prompt = self._maybe_expand_magic_prompt(prompt or "", imgs, target_w, target_h)
 
-        # 2) Encode caption verbatim with the clean LoRA-free Qwen3-VL-8B CLIP
+        # 2) Encode caption with the clean LoRA-free Qwen3-VL-8B CLIP
         positive = self._encode_text(eff_prompt)
 
-        # 3) Encode 32px-snapped reference images via official ReferenceMultiLatent (or ReferenceLatent fallback)
-        latent = None
         ref_channels = None
         ref_downscale = None
-        if imgs and self.vae is not None:
-            prepared_refs = self._prepare_32px_ref_tensors(imgs, target_w, target_h)
-            used_multi = False
-            if has_comfy_node("ReferenceMultiLatent"):
-                rml_imgs = {f"image{i}": t for i, t in enumerate(prepared_refs)}
-                for res_arg in ({"resolution": "keep resolution"}, "keep resolution"):
-                    try:
-                        res = invoke_comfy_node(
-                            "ReferenceMultiLatent",
-                            positive=positive,
-                            resolution=res_arg,
-                            vae=self.vae,
-                            images=rml_imgs,
-                        )
-                        if res and res[0] is not None:
-                            positive = res[0]
-                            if len(res) >= 3 and isinstance(res[2], dict) and "samples" in res[2]:
-                                latent = res[2]
-                            used_multi = True
-                            break
-                    except Exception:
-                        continue
-
-            if not used_multi and has_comfy_node("ReferenceLatent"):
-                for rgb in prepared_refs:
-                    ref_samples = self.vae.encode(rgb)
-                    if isinstance(ref_samples, torch.Tensor) and ref_samples.ndim >= 4:
-                        ref_channels = int(ref_samples.shape[1])
-                        est = float(max(int(rgb.shape[1]), int(rgb.shape[2]))) / float(
-                            max(1, max(int(ref_samples.shape[-2]), int(ref_samples.shape[-1])))
-                        )
-                        ref_downscale = min((8, 16, 32), key=lambda c: abs(c - est))
-                    positive = invoke_comfy_node(
-                        "ReferenceLatent",
-                        conditioning=positive,
-                        latent={"samples": ref_samples},
-                    )[0]
+        if imgs and self.vae is not None and has_comfy_node("ReferenceLatent"):
+            max_ref_edge = max(1024, max(int(target_w), int(target_h)))
+            for img_i, img_t in enumerate(imgs):
+                rgb = img_t[:, :, :, :3]
+                if rgb.ndim == 4:
+                    rh_in, rw_in = int(rgb.shape[1]), int(rgb.shape[2])
+                    if img_i == 0:
+                        if rh_in != int(target_h) or rw_in != int(target_w):
+                            interp_mode = "area" if (rh_in > int(target_h) or rw_in > int(target_w)) else "bilinear"
+                            kw_i = {"align_corners": False} if interp_mode == "bilinear" else {}
+                            rgb = torch.nn.functional.interpolate(
+                                rgb.movedim(-1, 1), size=(int(target_h), int(target_w)), mode=interp_mode, **kw_i
+                            ).movedim(1, -1).contiguous()
+                    elif max(rh_in, rw_in) > max_ref_edge:
+                        sc_r = float(max_ref_edge) / float(max(rh_in, rw_in))
+                        nh_r = max(64, int(round((rh_in * sc_r) / 32.0)) * 32)
+                        nw_r = max(64, int(round((rw_in * sc_r) / 32.0)) * 32)
+                        rgb = torch.nn.functional.interpolate(
+                            rgb.movedim(-1, 1), size=(nh_r, nw_r), mode="area"
+                        ).movedim(1, -1).contiguous()
+                ref_samples = self.vae.encode(rgb)
+                if isinstance(ref_samples, torch.Tensor) and ref_samples.ndim >= 4:
+                    ref_channels = int(ref_samples.shape[1])
+                    est = float(max(int(rgb.shape[1]), int(rgb.shape[2]))) / float(
+                        max(1, max(int(ref_samples.shape[-2]), int(ref_samples.shape[-1])))
+                    )
+                    ref_downscale = min((8, 16, 32), key=lambda c: abs(c - est))
+                positive = invoke_comfy_node(
+                    "ReferenceLatent",
+                    conditioning=positive,
+                    latent={"samples": ref_samples},
+                )[0]
 
         negative = zero_out_conditioning(positive)
 
-        if latent is None and has_comfy_node("EmptyFlux2LatentImage"):
+        latent = None
+        if has_comfy_node("EmptyFlux2LatentImage"):
             try:
                 latent = invoke_comfy_node(
                     "EmptyFlux2LatentImage",
@@ -287,19 +228,24 @@ class Ideogram46Backend(ImageEditorBackend):
             )
         return positive, negative, latent
 
-    def _build_ideogram4_sigmas(self, steps: int, target_w: int, target_h: int):
+    def _build_ideogram4_sigmas(self, steps: int, target_w: int, target_h: int, denoise: float = 1.0):
         if not has_comfy_node("Ideogram4Scheduler"):
             return None
         try:
+            eff_steps = max(1, int(steps))
+            dn = max(0.05, min(1.0, float(denoise)))
+            sched_steps = eff_steps if dn >= 0.999 else max(eff_steps, int(round(float(eff_steps) / dn)))
             sigmas = invoke_comfy_node(
                 "Ideogram4Scheduler",
-                steps=max(1, int(steps)),
+                steps=int(sched_steps),
                 width=int(target_w),
                 height=int(target_h),
                 mu=float(self.mu),
                 std=float(self.std),
                 alpha=float(self.alpha),
             )[0]
+            if dn < 0.999 and isinstance(sigmas, torch.Tensor) and sigmas.numel() > (eff_steps + 1):
+                sigmas = sigmas[-(eff_steps + 1):].contiguous()
             return sigmas
         except Exception as e:
             print(f"[ComfyUI-jvXimage-editor] Ideogram4Scheduler fallback to standard scheduler: {e}")
@@ -323,10 +269,9 @@ class Ideogram46Backend(ImageEditorBackend):
         stage_schedule=None,
         preview_mode: str = "auto",
         model_override=None,
-        allow_snapback: bool = True,
     ):
         active_model = model_override if model_override is not None else self.model
-        sigmas = None if stage_schedule else self._build_ideogram4_sigmas(steps, target_w, target_h)
+        sigmas = None if stage_schedule else self._build_ideogram4_sigmas(steps, target_w, target_h, denoise=denoise)
         decoded, pil_rgb, out_w, out_h = sample_and_decode_latent(
             work_model=active_model,
             vae=self.vae,
@@ -349,9 +294,8 @@ class Ideogram46Backend(ImageEditorBackend):
             sigmas=sigmas,
         )
 
-        # Optional native Ideogram46Snapback post-pass (restores unchanged pixels from reference).
-        # Automatically bypassed when allow_snapback=False (e.g. 3D Camera Angle viewpoint changes).
-        if allow_snapback and self.use_snapback and self._last_primary_tensor is not None and has_comfy_node("Ideogram46Snapback"):
+        # Optional native Ideogram46Snapback post-pass (restores unchanged pixels from reference)
+        if self.use_snapback and self._last_primary_tensor is not None and has_comfy_node("Ideogram46Snapback"):
             try:
                 ref_t = self._last_primary_tensor[:, :, :, :3]
                 if ref_t.ndim == 4 and (int(ref_t.shape[1]) != int(decoded.shape[1]) or int(ref_t.shape[2]) != int(decoded.shape[2])):
