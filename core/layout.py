@@ -928,9 +928,10 @@ def assemble_flux3_json_bbox_prompt(
     bbox_ref_tags = bbox_ref_tags or {}
 
     base_text = ""
-    if prompt_in is not None and str(prompt_in).strip():
+    if prompt_in is not None:
         ps = str(prompt_in).strip()
-        base_text = translate_to_english(ps) if (translate_to_en and contains_non_ascii(ps)) else ps
+        if ps:
+            base_text = translate_to_english(ps) if (translate_to_en and contains_non_ascii(ps)) else ps
     elif global_prompt and global_prompt.strip():
         gs = global_prompt.strip()
         base_text = translate_to_english(gs) if (translate_to_en and contains_non_ascii(gs)) else gs
@@ -1141,9 +1142,10 @@ def assemble_prompt(
 
     if is_t2i:
         scene_parts = []
-        if prompt_in is not None and str(prompt_in).strip():
+        if prompt_in is not None:
             ps = str(prompt_in).strip()
-            scene_parts.append(translate_to_english(ps) if translate_to_en else ps)
+            if ps:
+                scene_parts.append(translate_to_english(ps) if translate_to_en else ps)
         elif global_prompt and global_prompt.strip():
             gs = global_prompt.strip()
             scene_parts.append(translate_to_english(gs) if translate_to_en else gs)
@@ -1406,9 +1408,10 @@ def partition_t2i_bboxes(
     translate_to_en: bool = False,
 ):
     scene_parts = []
-    if prompt_in is not None and str(prompt_in).strip():
+    if prompt_in is not None:
         ps = str(prompt_in).strip()
-        scene_parts.append(translate_to_english(ps) if translate_to_en else ps)
+        if ps:
+            scene_parts.append(translate_to_english(ps) if translate_to_en else ps)
     elif global_prompt and global_prompt.strip():
         gs = global_prompt.strip()
         scene_parts.append(translate_to_english(gs) if translate_to_en else gs)

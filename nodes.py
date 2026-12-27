@@ -629,9 +629,8 @@ class jvX_Image_Editor:
                         f"(turnaround sheet with person detected + standalone garment in Ref)"
                     )
 
-        has_global_edit_prompt = bool(
-            (prompt_in is not None and str(prompt_in).strip()) or global_prompt.strip()
-        )
+        effective_global_prompt = str(prompt_in).strip() if prompt_in is not None else global_prompt.strip()
+        has_global_edit_prompt = bool(effective_global_prompt)
         has_visible_bbox_prompt = any(
             bb.get("visible", True)
             and bool(
@@ -1053,11 +1052,7 @@ class jvX_Image_Editor:
                     "union_area": max(1e-6, (bx2 - bx1) * (by2 - by1)),
                 })
             if clusters:
-                base_global_text = (
-                    str(prompt_in).strip()
-                    if (prompt_in is not None and str(prompt_in).strip())
-                    else global_prompt.strip()
-                )
+                base_global_text = effective_global_prompt
                 has_global_pass = bool(base_global_text)
                 total_stages = (1 if has_global_pass else 0) + len(clusters)
                 stage_log = []
@@ -1288,11 +1283,7 @@ class jvX_Image_Editor:
 
             out_prompt = final_prompt
 
-            eff_global_text = (
-                str(prompt_in).strip()
-                if (prompt_in is not None and str(prompt_in).strip())
-                else global_prompt.strip()
-            )
+            eff_global_text = effective_global_prompt
             if eff_global_text and translate_to_en:
                 eff_global_text = translate_to_english(eff_global_text)
 
@@ -1362,9 +1353,7 @@ class jvX_Image_Editor:
             )
 
             preserve_mode = str(prompt_cfg.get("preserveUnmasked") or "auto").lower().strip()
-            has_global_prompt = bool(
-                (prompt_in is not None and str(prompt_in).strip()) or global_prompt.strip()
-            )
+            has_global_prompt = bool(effective_global_prompt)
             # Native JSON BBox models (FLUX 3 Image Klein) preserve unmasked areas natively in 1 pass;
             # forcing BBox-border cutout stitching in "auto" mode creates visible seams on desk legs/frames.
             should_preserve_unmasked = (
@@ -1492,11 +1481,7 @@ class jvX_Image_Editor:
             out_prompt = f"{out_prompt}\n\n[Stage 2 - AI Blend Text ({t_crop_w}x{t_crop_h} -> {t_work_w}x{t_work_h})]\n{txt_blend_prompt}".strip()
 
         face_detailer_cfg = state.get("faceDetailer") or {"mode": "auto"}
-        global_text_for_fd = (
-            str(prompt_in).strip()
-            if (prompt_in is not None and str(prompt_in).strip())
-            else global_prompt.strip()
-        )
+        global_text_for_fd = effective_global_prompt
 
         if not ma_active:
             after_pil, fd_log = run_face_detailer(
@@ -1570,11 +1555,7 @@ class jvX_Image_Editor:
                 if (raw_bg_hint and (translate_to_en or contains_non_ascii(raw_bg_hint)))
                 else raw_bg_hint
             )
-            raw_global_only = (
-                str(prompt_in).strip()
-                if (prompt_in is not None and str(prompt_in).strip())
-                else global_prompt.strip()
-            )
+            raw_global_only = effective_global_prompt
             global_for_angle = ""
             if raw_global_only and (not has_visible_bbox_prompt):
                 global_for_angle = (
