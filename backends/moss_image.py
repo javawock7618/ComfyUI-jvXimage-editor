@@ -58,6 +58,7 @@ class MossImageBackend(ImageEditorBackend):
                 preserve_latent_shape=False,
                 use_crop_edit_for_bboxes=True,
                 use_json_bbox_prompt=False,
+                supports_camera_angle=False,
             ),
         )
         self.edit_lora = str(edit_lora or MOSS_EDIT_LORA_AUTO_CHOICE)

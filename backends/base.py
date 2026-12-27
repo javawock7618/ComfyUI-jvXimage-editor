@@ -17,6 +17,8 @@ from ..core.layout import (
 from ..core.sampler import sample_and_decode_latent
 from ..core.utils import (
     COLOR_NAME_MAP,
+    LORA_AUTO_CHOICE,
+    resolve_outpaint_lora_model,
     get_vae_downscale_factor,
     get_vae_latent_channels,
     has_comfy_node,
@@ -48,6 +50,7 @@ class BackendCapabilities:
     preserve_latent_shape: bool = False
     use_crop_edit_for_bboxes: bool = False
     use_json_bbox_prompt: bool = False
+    supports_camera_angle: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -62,11 +65,26 @@ class ImageEditorBackend:
         clip,
         vae,
         capabilities: BackendCapabilities,
+        outpaint_lora: str = LORA_AUTO_CHOICE,
+        outpaint_lora_strength: float = 1.0,
     ):
         self.model = model
         self.clip = clip
         self.vae = vae
         self.capabilities = capabilities
+        self.outpaint_lora = str(outpaint_lora or LORA_AUTO_CHOICE)
+        self.outpaint_lora_strength = float(outpaint_lora_strength if outpaint_lora_strength is not None else 1.0)
+        self._cached_outpaint_state = None
+
+    def get_outpaint_model_and_state(self):
+        if self._cached_outpaint_state is None:
+            self._cached_outpaint_state = resolve_outpaint_lora_model(
+                model=self.model,
+                lora_choice=self.outpaint_lora,
+                strength_model=self.outpaint_lora_strength,
+                backend_id=self.capabilities.backend_id,
+            )
+        return self._cached_outpaint_state
 
     def format_ref_tag(self, idx_1based: int) -> str:
         if self.capabilities.supports_image_tags:

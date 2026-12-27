@@ -875,7 +875,9 @@ class jvX_Image_Editor:
         ma_raw_shots = ma_cfg.get("shots") if isinstance(ma_cfg.get("shots"), list) else []
         ma_use_multishot = bool(ma_cfg.get("enabled", False)) and bool(ma_cfg.get("multiShot", False)) and len(ma_raw_shots) > 0
         ma_shot_specs = []
-        if (not is_t2i) and bool(ma_cfg.get("enabled", False)):
+        if (not is_t2i) and bool(ma_cfg.get("enabled", False)) and (not bool(getattr(caps, "supports_camera_angle", True))):
+            print(f"[ComfyUI-jvXimage-editor] 3D Camera Angle skipped: not supported by {caps.display_name}.")
+        if (not is_t2i) and bool(ma_cfg.get("enabled", False)) and bool(getattr(caps, "supports_camera_angle", True)):
             if ma_use_multishot:
                 for sh in ma_raw_shots:
                     if not isinstance(sh, dict):

@@ -187,7 +187,7 @@ const BACKEND_PROFILES = {
         maxAzimuth: 45,
         minElevation: -60,
         maxElevation: 90,
-        angleMode: "pan_outpaint",
+        angleMode: "none",
     },
     canvas_only: {
         id: "canvas_only",
@@ -1088,6 +1088,14 @@ function ensureStyles() {
             color: #38bdf8;
             border-bottom-color: #38bdf8;
             background: #151922;
+        }
+        .jvx-ie-tab.disabled {
+            opacity: 0.38;
+            cursor: not-allowed;
+            color: #64748b;
+        }
+        .jvx-ie-tab.disabled:hover {
+            color: #64748b;
         }
         .jvx-ie-pane {
             flex: 1 1 0%;
@@ -2742,7 +2750,13 @@ function attachImageEditorUI(node) {
         });
     });
 
+    function isAngleSupportedByBackend() {
+        const prof = getActiveBackendProfile();
+        return Boolean(prof && prof.angleMode && prof.angleMode !== "none");
+    }
+
     function setSidebarTab(nextTab) {
+        if (nextTab === "angle" && !isAngleSupportedByBackend()) return;
         activeTab = nextTab;
         tabEls.forEach(([tid, el, p]) => {
             el.classList.toggle("active", tid === activeTab);
@@ -2783,6 +2797,7 @@ function attachImageEditorUI(node) {
     });
 
     function isAngleEffectivelyActive() {
+        if (!isAngleSupportedByBackend()) return false;
         const ma = state.multiAngle || {};
         if (!ma.enabled) return false;
         if (ma.multiShot && Array.isArray(ma.shots) && ma.shots.length > 0) return true;
@@ -2798,6 +2813,7 @@ function attachImageEditorUI(node) {
     btnAngleView.textContent = "🎥 Angle (Beta)";
     btnAngleView.title = "Interactive 3D Camera Angle (Beta • MiniMax-H3 / Qwen 2511 Recommended)";
     btnAngleView.addEventListener("click", () => {
+        if (!isAngleSupportedByBackend()) return;
         if (viewMode === "angle") {
             viewMode = "edit";
         } else {
@@ -2965,9 +2981,20 @@ function attachImageEditorUI(node) {
         if (state.multiAngle && Math.abs(Number(state.multiAngle.azimuth || 0)) > maxAz) {
             state.multiAngle.azimuth = clamp(Math.round(Number(state.multiAngle.azimuth || 0)), -maxAz, maxAz);
         }
+        if (!isAngleSupportedByBackend()) {
+            if (viewMode === "angle") viewMode = "edit";
+            if (activeTab === "angle") {
+                activeTab = "layers";
+                tabEls.forEach(([tid, el, p]) => {
+                    el.classList.toggle("active", tid === activeTab);
+                    p.classList.toggle("active", tid === activeTab);
+                });
+            }
+        }
         if (autoAdoptIfChanged && prof.id !== "canvas_only" && state.lastBackendId !== prof.id) {
             applyBackendDefaults(prof, true);
         }
+        syncToolbar();
     }
 
     topBar.append(
@@ -5751,16 +5778,36 @@ function attachImageEditorUI(node) {
         if (sideTextBtn) {
             sideTextBtn.classList.toggle("active", viewMode === "edit" && tool === "text");
         }
-        const angleAct = isAngleEffectivelyActive();
+        const angleSup = isAngleSupportedByBackend();
+        const activeProfForAngle = getActiveBackendProfile();
+        if (!angleSup) {
+            if (viewMode === "angle") viewMode = "edit";
+            if (activeTab === "angle") {
+                activeTab = "layers";
+                tabEls.forEach(([tid, el, p]) => {
+                    el.classList.toggle("active", tid === activeTab);
+                    p.classList.toggle("active", tid === activeTab);
+                });
+            }
+        }
+        const angleAct = angleSup && isAngleEffectivelyActive();
         btnEditView.classList.toggle("active", viewMode === "edit");
-        btnAngleView.classList.toggle("active", viewMode === "angle");
+        btnAngleView.disabled = !angleSup;
+        btnAngleView.classList.toggle("active", angleSup && viewMode === "angle");
         btnAngleView.textContent = angleAct ? "🎥 Angle (Beta) ●" : "🎥 Angle (Beta)";
         btnAngleView.style.borderColor = angleAct ? "#f59e0b" : "";
+        btnAngleView.title = angleSup
+            ? "Interactive 3D Camera Angle (Beta • MiniMax-H3 / Ideogram 4.6 / Qwen 2511 Recommended)"
+            : `3D Camera Angle is not supported by ${activeProfForAngle.short}`;
         const angleTabEntry = tabEls.find(([tid]) => tid === "angle");
         if (angleTabEntry) {
+            angleTabEntry[1].classList.toggle("disabled", !angleSup);
+            angleTabEntry[1].title = angleSup
+                ? "3D Camera Angle (Beta • MiniMax-H3 / Ideogram 4.6 / Qwen 2511 Recommended)"
+                : `3D Camera Angle is not supported by ${activeProfForAngle.short}`;
             angleTabEntry[1].innerHTML = angleAct
                 ? `Angle <span style="font-size:8.5px;font-weight:800;color:#fbbf24;">BETA</span> <span style="color:#4ade80;">●</span>`
-                : `Angle <span style="font-size:8.5px;font-weight:800;color:#fbbf24;">BETA</span>`;
+                : `Angle <span style="font-size:8.5px;font-weight:800;color:${angleSup ? "#fbbf24" : "#64748b"};">BETA</span>`;
         }
         btnCompareView.classList.toggle("active", viewMode === "compare");
         angleEl.classList.toggle("visible", viewMode === "angle");
