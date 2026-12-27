@@ -1,4 +1,4 @@
-import html as html_lib
+import hashlib
 import inspect
 import json
 import os
@@ -60,10 +60,9 @@ COLOR_NAME_MAP = {
 }
 
 _TRANSLATE_CACHE = {}
-_TRANSLATE_FAIL_CACHE = {}  # {src: (timestamp, fallback_text)}
-_TRANSLATE_PROVIDER_COOLDOWN = {}  # {provider_name: resume_monotonic_ts}
-_TRANSLATE_LAST_REQ_TS = {}  # {provider_name: last_monotonic_ts}
-_TRANSLATE_LAST_WARN_TS = 0.0
+_TRANSLATE_FAIL_CACHE = {}
+_TRANSLATE_COOLDOWN_UNTIL = {}
+_TRANSLATE_LAST_FALLBACK_LOG = 0.0
 
 _OFFLINE_JA_GLOSSARY = [
     ("アコースティックギター", "acoustic guitar"),
@@ -85,11 +84,63 @@ _OFFLINE_JA_GLOSSARY = [
     ("後姿", "seen from behind (back view)"),
     ("後ろ向き", "facing away from the camera (back view)"),
     ("背面", "rear back view"),
+    ("正面を向く", "facing forward"),
+    ("正面", "front view"),
+    ("横向き", "side view"),
+    ("横顔", "side profile"),
+    ("全身", "full body"),
+    ("着せ替え", "try on outfit"),
+    ("着替えさせる", "dress in outfit"),
+    ("着替える", "change outfit"),
+    ("着せる", "dress in"),
+    ("着せて", "dress in"),
+    ("試着", "try on"),
+    ("セーラー服", "sailor uniform"),
+    ("学生服", "school uniform"),
+    ("ブレザー", "blazer"),
+    ("制服", "uniform"),
+    ("ワンピース", "one-piece dress"),
+    ("ドレス", "dress"),
+    ("スカート", "skirt"),
+    ("ジャケット", "jacket"),
+    ("パーカー", "hoodie"),
+    ("セーター", "sweater"),
+    ("Tシャツ", "t-shirt"),
+    ("シャツ", "shirt"),
+    ("コート", "coat"),
+    ("ズボン", "pants"),
+    ("ジーンズ", "jeans"),
+    ("水着", "swimsuit"),
+    ("ビキニ", "bikini"),
+    ("着物", "kimono"),
+    ("浴衣", "yukata"),
+    ("スニーカー", "sneakers"),
+    ("ブーツ", "boots"),
+    ("靴下", "socks"),
+    ("靴", "shoes"),
+    ("帽子", "hat"),
+    ("サングラス", "sunglasses"),
+    ("眼鏡", "glasses"),
+    ("メガネ", "glasses"),
+    ("削除して", "remove"),
+    ("削除", "remove"),
+    ("消去して", "remove"),
+    ("消去", "remove"),
+    ("消して", "remove"),
+    ("消す", "remove"),
+    ("置き換える", "replace with"),
+    ("変更する", "change to"),
     ("座っている", "sitting down"),
     ("座って", "sitting down, "),
     ("座る", "sitting down"),
     ("立っている", "standing"),
     ("立つ", "standing"),
+    ("歩いている", "walking"),
+    ("歩く", "walking"),
+    ("走っている", "running"),
+    ("走る", "running"),
+    ("笑顔", "smiling"),
+    ("笑う", "smiling"),
     ("寝ている", "lying down"),
     ("横になる", "lying down"),
     ("女性", "woman"),
@@ -106,6 +157,12 @@ _OFFLINE_JA_GLOSSARY = [
     ("机", "desk"),
     ("ベッドの上", "on the bed"),
     ("ベッド", "bed"),
+    ("青空", "blue sky"),
+    ("夕暮れ", "sunset"),
+    ("夜景", "night view"),
+    ("夜", "night"),
+    ("部屋", "room"),
+    ("背景", "background"),
 ]
 
 
@@ -117,6 +174,9 @@ def _offline_ja_fallback(text: str) -> str:
     out = re.sub(r"[、。]+", ", ", out)
     out = re.sub(r"\s+", " ", out).strip(" ,")
     return out if out else str(text or "")
+
+_OUTPAINT_LORA_CACHE = {}
+
 
 def is_raw_filename(filename: str) -> bool:
     ext = os.path.splitext(str(filename or ""))[1].lower()
@@ -256,6 +316,16 @@ def contains_non_ascii(s: str) -> bool:
     return any(ord(c) > 127 for c in str(s or ""))
 
 
+def image_content_hash(pil_img: Image.Image) -> str:
+    if pil_img is None:
+        return "none"
+    try:
+        small = pil_img.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+        return hashlib.sha1(f"{pil_img.size[0]}x{pil_img.size[1]}:".encode() + small.tobytes()).hexdigest()[:16]
+    except Exception:
+        return "none"
+
+
 _QUOTED_LITERAL_RE = re.compile(
     r"「([^「」\r\n]+)」"
     r"|『([^『』\r\n]+)』"
@@ -324,41 +394,27 @@ def translate_to_english(text: str) -> str:
         _TRANSLATE_CACHE[src] = res
         return res
 
-    now_m = time.monotonic()
+    global _TRANSLATE_LAST_FALLBACK_LOG
+    now = time.monotonic()
+
+    # Reuse recent fallback result within TTL to prevent repeated API hammering on rate limit
     fail_entry = _TRANSLATE_FAIL_CACHE.get(src)
-    if fail_entry is not None and (now_m - fail_entry[0]) < 60.0:
-        return fail_entry[1]
+    if fail_entry is not None:
+        exp_ts, fb_val = fail_entry
+        if now < exp_ts:
+            return fb_val
+        _TRANSLATE_FAIL_CACHE.pop(src, None)
 
-    def _is_ja_text(s_chk: str) -> bool:
-        return bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", s_chk))
-
-    def _throttle(prov: str, min_gap: float = 0.25):
-        last_t = _TRANSLATE_LAST_REQ_TS.get(prov, 0.0)
-        gap = time.monotonic() - last_t
-        if gap < min_gap:
-            time.sleep(min_gap - gap)
-        _TRANSLATE_LAST_REQ_TS[prov] = time.monotonic()
-
-    def _set_cooldown(prov: str, secs: float):
-        _TRANSLATE_PROVIDER_COOLDOWN[prov] = time.monotonic() + secs
-
-    def _in_cooldown(prov: str) -> bool:
-        return time.monotonic() < _TRANSLATE_PROVIDER_COOLDOWN.get(prov, 0.0)
-
-    def _try_google_gtx(q_text: str) -> str:
-        _throttle("google_gtx", 0.25)
+    def _try_google_gtx(q_txt: str) -> str:
         qs = urllib.parse.urlencode({
             "client": "gtx",
             "sl": "auto",
             "tl": "en",
             "dt": "t",
-            "q": q_text,
+            "q": q_txt,
         })
         url = f"https://translate.googleapis.com/translate_a/single?{qs}"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
@@ -366,94 +422,88 @@ def translate_to_english(text: str) -> str:
             return "".join(parts).strip()
         return ""
 
-    def _try_google_mobile(q_text: str) -> str:
-        _throttle("google_m", 0.25)
+    def _try_google_clients5(q_txt: str) -> str:
         qs = urllib.parse.urlencode({
-            "sl": "ja" if _is_ja_text(q_text) else "auto",
+            "client": "dict-chrome-ex",
+            "sl": "auto",
             "tl": "en",
-            "q": q_text,
+            "q": q_txt,
         })
-        url = f"https://translate.google.com/m?{qs}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-        m_res = re.search(r'class="result-container"[^>]*>(.*?)</div>', body, flags=re.DOTALL)
-        if m_res:
-            return html_lib.unescape(re.sub(r"<[^>]+>", "", m_res.group(1))).strip()
-        return ""
-
-    def _try_mymemory(q_text: str) -> str:
-        # MyMemory single-query limit is ~500 bytes; skip overly long strings cleanly
-        if len(q_text.encode("utf-8")) > 480:
-            return ""
-        _throttle("mymemory", 0.25)
-        lp = "ja|en" if _is_ja_text(q_text) else "autodetect|en"
-        qs = urllib.parse.urlencode({"q": q_text, "langpair": lp})
-        url = f"https://api.mymemory.translated.net/get?{qs}"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-        )
+        url = f"https://clients5.google.com/translate_a/t?{qs}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        status = int(data.get("responseStatus") or 0)
-        if status == 429:
-            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
-        if status != 200:
-            return ""
-        txt_out = str((data.get("responseData") or {}).get("translatedText") or "").strip()
-        if not txt_out or "MYMEMORY WARNING" in txt_out.upper() or "QUERY LENGTH LIMIT" in txt_out.upper():
-            return ""
-        return html_lib.unescape(txt_out)
+        if isinstance(data, list) and len(data) > 0:
+            first = data[0]
+            if isinstance(first, list) and len(first) > 0 and isinstance(first[0], str):
+                return first[0].strip()
+            if isinstance(first, str):
+                return first.strip()
+        return ""
+
+    def _try_mymemory(q_txt: str) -> str:
+        has_jp = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", q_txt))
+        langpair = "ja|en" if has_jp else "autodetect|en"
+        qs = urllib.parse.urlencode({
+            "q": q_txt[:490],
+            "langpair": langpair,
+        })
+        url = f"https://api.mymemory.translated.net/get?{qs}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and int(data.get("responseStatus") or 0) == 200:
+            tr_txt = str((data.get("responseData") or {}).get("translatedText") or "").strip()
+            if tr_txt and "MYMEMORY WARNING" not in tr_txt.upper():
+                return tr_txt
+        return ""
+
+    providers = (
+        ("google_gtx", _try_google_gtx),
+        ("google_clients5", _try_google_clients5),
+        ("mymemory", _try_mymemory),
+    )
 
     translated = ""
     last_err = None
-    providers = [
-        ("google_gtx", _try_google_gtx, 180.0),
-        ("mymemory", _try_mymemory, 300.0),
-        ("google_m", _try_google_mobile, 180.0),
-    ]
-    for prov_name, prov_fn, cd_secs in providers:
-        if _in_cooldown(prov_name):
+    for pname, pfn in providers:
+        if now < float(_TRANSLATE_COOLDOWN_UNTIL.get(pname, 0.0)):
             continue
         try:
-            cand = prov_fn(masked)
+            cand = pfn(masked)
             if cand:
                 translated = cand
                 break
         except urllib.error.HTTPError as e:
             last_err = e
-            if e.code in (429, 403, 503):
-                _set_cooldown(prov_name, cd_secs)
+            cooldown = 180.0 if int(getattr(e, "code", 0)) == 429 else 45.0
+            _TRANSLATE_COOLDOWN_UNTIL[pname] = now + cooldown
         except Exception as e:
             last_err = e
-            _set_cooldown(prov_name, 30.0)
+            _TRANSLATE_COOLDOWN_UNTIL[pname] = now + 45.0
 
     if not translated:
         fb = _restore_all(_offline_ja_fallback(masked))
-        global _TRANSLATE_LAST_WARN_TS
-        now_w = time.monotonic()
-        if (now_w - _TRANSLATE_LAST_WARN_TS) >= 30.0:
-            _TRANSLATE_LAST_WARN_TS = now_w
-            err_msg = f" ({last_err})" if last_err is not None else ""
-            print(f"[ComfyUI-jvXimage-editor] Online translation unavailable{err_msg}; used local fallback.")
         if len(_TRANSLATE_FAIL_CACHE) >= 128:
             _TRANSLATE_FAIL_CACHE.clear()
-        _TRANSLATE_FAIL_CACHE[src] = (now_w, fb)
+        _TRANSLATE_FAIL_CACHE[src] = (now + 60.0, fb)
+        if now - _TRANSLATE_LAST_FALLBACK_LOG >= 60.0:
+            _TRANSLATE_LAST_FALLBACK_LOG = now
+            reason = str(last_err) if last_err is not None else "all providers cooling down"
+            print(
+                f"[ComfyUI-jvXimage-editor] Online translation unavailable ({reason}); "
+                "using local fallback (cooling down to prevent 429)."
+            )
         return fb
+
+    if not translated:
+        return src
 
     translated = _restore_all(translated)
 
     if len(_TRANSLATE_CACHE) >= 256:
         _TRANSLATE_CACHE.clear()
     _TRANSLATE_CACHE[src] = translated
-    _TRANSLATE_FAIL_CACHE.pop(src, None)
     return translated
 
 
@@ -574,6 +624,211 @@ def get_vae_latent_channels(vae, default: int = 16) -> int:
     return int(default)
 
 
+LORA_AUTO_CHOICE = "auto (detect outpaint LoRA)"
+LORA_UPSTREAM_CHOICE = "upstream (already loaded in model)"
+LORA_NONE_CHOICE = "none (base model blur_extend)"
+
+
+def get_outpaint_lora_choices() -> list:
+    choices = [LORA_AUTO_CHOICE, LORA_UPSTREAM_CHOICE, LORA_NONE_CHOICE]
+    if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
+        try:
+            choices.extend(list(folder_paths.get_filename_list("loras")))
+        except Exception:
+            pass
+    return choices
+
+
+def _auto_find_outpaint_lora_name(backend_id: str) -> str:
+    if folder_paths is None or not hasattr(folder_paths, "get_filename_list"):
+        return ""
+    try:
+        all_loras = list(folder_paths.get_filename_list("loras"))
+    except Exception:
+        return ""
+    bk = str(backend_id or "").strip().lower()
+    candidates = []
+    for name in all_loras:
+        low = str(name).replace("\\", "/").lower()
+        if "outpaint" not in low:
+            continue
+        if bk == "qwen21" and "qwen" in low:
+            # Prefer v2 over v1 if both are installed
+            score = (2 if "v2" in low else 1, len(low) * -1)
+            candidates.append((score, name))
+        elif bk == "flux3_klein" and ("flux" in low or "klein" in low):
+            score = (2 if ("flux-3" in low or "flux3" in low or "klein" in low) else 1, len(low) * -1)
+            candidates.append((score, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def resolve_outpaint_lora_model(model, lora_choice: str, strength_model: float, backend_id: str):
+    """Return (work_model, outpaint_lora_active: bool, label: str) for Angle Pan-Outpaint."""
+    choice = str(lora_choice or LORA_AUTO_CHOICE).strip()
+    strength = float(strength_model if strength_model is not None else 1.0)
+
+    if choice == LORA_NONE_CHOICE or abs(strength) < 1e-4:
+        return model, False, "OFF (blur_extend)"
+
+    if choice == LORA_UPSTREAM_CHOICE:
+        return model, True, "upstream"
+
+    target_lora = _auto_find_outpaint_lora_name(backend_id) if choice in ("", LORA_AUTO_CHOICE) else choice
+    if not target_lora:
+        print(
+            f"[ComfyUI-jvXimage-editor] No matching Outpaint LoRA found in models/loras for '{backend_id}'; "
+            "falling back to base model blur_extend."
+        )
+        return model, False, "auto-fallback (blur_extend)"
+
+    if folder_paths is None:
+        return model, False, "unavailable (blur_extend)"
+
+    try:
+        import comfy.sd as comfy_sd
+        import comfy.utils as comfy_utils
+    except Exception:
+        comfy_sd = getattr(comfy, "sd", None) if comfy is not None else None
+        comfy_utils = getattr(comfy, "utils", None) if comfy is not None else None
+
+    if comfy_sd is None or comfy_utils is None:
+        print("[ComfyUI-jvXimage-editor] comfy.sd unavailable for LoRA loading; falling back to blur_extend.")
+        return model, False, "unavailable (blur_extend)"
+
+    lora_path = folder_paths.get_full_path("loras", target_lora)
+    if not lora_path or not os.path.isfile(lora_path):
+        print(f"[ComfyUI-jvXimage-editor] Outpaint LoRA file not found ({target_lora}); falling back to blur_extend.")
+        return model, False, "missing (blur_extend)"
+
+    try:
+        try:
+            mtime = os.path.getmtime(lora_path)
+        except Exception:
+            mtime = 0.0
+        cache_key = (os.path.abspath(lora_path), mtime)
+        lora_sd = _OUTPAINT_LORA_CACHE.get(cache_key)
+        if lora_sd is None:
+            lora_sd = comfy_utils.load_torch_file(lora_path, safe_load=True)
+            if len(_OUTPAINT_LORA_CACHE) >= 8:
+                _OUTPAINT_LORA_CACHE.clear()
+            _OUTPAINT_LORA_CACHE[cache_key] = lora_sd
+        patched_model, _ = comfy_sd.load_lora_for_models(model, None, lora_sd, strength, 0.0)
+        short_lbl = f"{os.path.basename(target_lora)} ({strength:.2f})"
+        print(f"[ComfyUI-jvXimage-editor] Loaded Angle Outpaint LoRA for {backend_id}: {short_lbl}")
+        return patched_model, True, short_lbl
+    except Exception as e:
+        print(f"[ComfyUI-jvXimage-editor] Failed to apply Outpaint LoRA '{target_lora}' ({e}); falling back to blur_extend.")
+        return model, False, "load-error (blur_extend)"
+MULTI_ANGLE_LORA_AUTO_CHOICE = "auto (detect multi-angle LoRA)"
+MULTI_ANGLE_LORA_UPSTREAM_CHOICE = "upstream (already loaded in model)"
+MULTI_ANGLE_LORA_NONE_CHOICE = "none (base model direct angle)"
+
+_MULTI_ANGLE_LORA_CACHE = {}
+
+
+def get_multi_angle_lora_choices() -> list:
+    choices = [
+        MULTI_ANGLE_LORA_AUTO_CHOICE,
+        MULTI_ANGLE_LORA_UPSTREAM_CHOICE,
+        MULTI_ANGLE_LORA_NONE_CHOICE,
+    ]
+    if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
+        try:
+            choices.extend(list(folder_paths.get_filename_list("loras")))
+        except Exception:
+            pass
+    return choices
+
+
+def _auto_find_multi_angle_lora_name(backend_id: str) -> str:
+    if folder_paths is None or not hasattr(folder_paths, "get_filename_list"):
+        return ""
+    try:
+        all_loras = list(folder_paths.get_filename_list("loras"))
+    except Exception:
+        return ""
+    bk = str(backend_id or "").strip().lower()
+    candidates = []
+    for name in all_loras:
+        low = str(name).replace("\\", "/").lower()
+        if "angle" not in low:
+            continue
+        if bk == "qwen_edit_2511":
+            # Exclude 2.1-specific angle LoRAs (incompatible architecture)
+            if "2.1" in low or "2_1" in low or "qwen21" in low:
+                continue
+            if "2511" in low:
+                score = (3, 1 if "multiple" in low or "multi" in low else 0, -len(low))
+                candidates.append((score, name))
+            elif "qwen" in low and ("multiple" in low or "multi" in low):
+                score = (2, 1 if "edit" in low else 0, -len(low))
+                candidates.append((score, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def resolve_multi_angle_lora_model(model, lora_choice: str, strength_model: float, backend_id: str):
+    """Return (work_model, multi_angle_lora_active: bool, label: str) for 360-deg Multi-Angle LoRA."""
+    choice = str(lora_choice or MULTI_ANGLE_LORA_AUTO_CHOICE).strip()
+    strength = float(strength_model if strength_model is not None else 0.9)
+
+    if choice == MULTI_ANGLE_LORA_NONE_CHOICE or abs(strength) < 1e-4:
+        return model, False, "OFF (base model)"
+
+    if choice == MULTI_ANGLE_LORA_UPSTREAM_CHOICE:
+        return model, True, "upstream"
+
+    target_lora = _auto_find_multi_angle_lora_name(backend_id) if choice in ("", MULTI_ANGLE_LORA_AUTO_CHOICE) else choice
+    if not target_lora:
+        print(
+            f"[ComfyUI-jvXimage-editor] No matching Multiple-Angles LoRA found in models/loras for '{backend_id}'; "
+            "falling back to base model direct camera prompt."
+        )
+        return model, False, "auto-fallback (base model)"
+
+    if folder_paths is None:
+        return model, False, "unavailable (base model)"
+
+    try:
+        import comfy.sd as comfy_sd
+        import comfy.utils as comfy_utils
+    except Exception:
+        comfy_sd = getattr(comfy, "sd", None) if comfy is not None else None
+        comfy_utils = getattr(comfy, "utils", None) if comfy is not None else None
+
+    if comfy_sd is None or comfy_utils is None:
+        print("[ComfyUI-jvXimage-editor] comfy.sd unavailable for LoRA loading; falling back to base model.")
+        return model, False, "unavailable (base model)"
+
+    lora_path = folder_paths.get_full_path("loras", target_lora)
+    if not lora_path or not os.path.isfile(lora_path):
+        print(f"[ComfyUI-jvXimage-editor] Multiple-Angles LoRA file not found ({target_lora}); falling back to base model.")
+        return model, False, "missing (base model)"
+
+    try:
+        try:
+            mtime = os.path.getmtime(lora_path)
+        except Exception:
+            mtime = 0.0
+        cache_key = (os.path.abspath(lora_path), mtime)
+        lora_sd = _MULTI_ANGLE_LORA_CACHE.get(cache_key)
+        if lora_sd is None:
+            lora_sd = comfy_utils.load_torch_file(lora_path, safe_load=True)
+            if len(_MULTI_ANGLE_LORA_CACHE) >= 8:
+                _MULTI_ANGLE_LORA_CACHE.clear()
+            _MULTI_ANGLE_LORA_CACHE[cache_key] = lora_sd
+        patched_model, _ = comfy_sd.load_lora_for_models(model, None, lora_sd, strength, 0.0)
+        short_lbl = f"{os.path.basename(target_lora)} ({strength:.2f})"
+        print(f"[ComfyUI-jvXimage-editor] Loaded Multiple-Angles LoRA for {backend_id}: {short_lbl}")
+        return patched_model, True, short_lbl
+    except Exception as e:
+        print(f"[ComfyUI-jvXimage-editor] Failed to apply Multiple-Angles LoRA '{target_lora}' ({e}); falling back to base model.")
+        return model, False, "load-error (base model)"
 MAGIC_PROMPT_LORA_AUTO_CHOICE = "auto (detect magic prompt LoRA)"
 MAGIC_PROMPT_LORA_NONE_CHOICE = "none (off)"
 

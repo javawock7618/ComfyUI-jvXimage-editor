@@ -21,7 +21,7 @@ def _normalize_en(text: str, translate_to_en: bool = False) -> str:
     s = str(text or "").strip()
     if not s:
         return ""
-    if translate_to_en or contains_non_ascii(s):
+    if translate_to_en and contains_non_ascii(s):
         return translate_to_english(s)
     return s
 
@@ -68,8 +68,12 @@ def is_tryon_bbox(bb: dict, translate_to_en: bool = False) -> bool:
     raw_p = str(bb.get("prompt") or "").strip()
     if not raw_p:
         return False
-    en = _normalize_en(raw_p, translate_to_en=translate_to_en)
-    return bool(_TRYON_PROMPT_RE.search(f"{raw_p} {en}"))
+    if _TRYON_PROMPT_RE.search(raw_p):
+        return True
+    if translate_to_en and contains_non_ascii(raw_p):
+        en = translate_to_english(raw_p)
+        return bool(_TRYON_PROMPT_RE.search(en))
+    return False
 
 
 def build_direct_tryon_prompt(
@@ -237,8 +241,12 @@ def is_rear_view_prompt(raw_text: str, translate_to_en: bool = False) -> bool:
     s = str(raw_text or "").strip()
     if not s:
         return False
-    en = _normalize_en(s, translate_to_en=translate_to_en)
-    return bool(_REAR_VIEW_RE.search(f"{s} {en}"))
+    if _REAR_VIEW_RE.search(s):
+        return True
+    if translate_to_en and contains_non_ascii(s):
+        en = translate_to_english(s)
+        return bool(_REAR_VIEW_RE.search(en))
+    return False
 
 
 def extract_turnaround_rear_panel_pil(ref_pil: Image.Image) -> Image.Image:
@@ -922,10 +930,10 @@ def assemble_flux3_json_bbox_prompt(
     base_text = ""
     if prompt_in is not None and str(prompt_in).strip():
         ps = str(prompt_in).strip()
-        base_text = translate_to_english(ps) if (translate_to_en or contains_non_ascii(ps)) else ps
+        base_text = translate_to_english(ps) if (translate_to_en and contains_non_ascii(ps)) else ps
     elif global_prompt and global_prompt.strip():
         gs = global_prompt.strip()
-        base_text = translate_to_english(gs) if (translate_to_en or contains_non_ascii(gs)) else gs
+        base_text = translate_to_english(gs) if (translate_to_en and contains_non_ascii(gs)) else gs
 
     raw_elements = []
     for idx, bb in enumerate(bboxes or []):
