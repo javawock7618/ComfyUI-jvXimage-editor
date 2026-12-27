@@ -2758,6 +2758,14 @@ function attachImageEditorUI(node) {
     function setSidebarTab(nextTab) {
         if (nextTab === "angle" && !isAngleSupportedByBackend()) return;
         activeTab = nextTab;
+        if (activeTab !== "angle") {
+            if (state.multiAngle && state.multiAngle.enabled) {
+                state.multiAngle.enabled = false;
+            }
+            if (viewMode === "angle") {
+                viewMode = "edit";
+            }
+        }
         tabEls.forEach(([tid, el, p]) => {
             el.classList.toggle("active", tid === activeTab);
             p.classList.toggle("active", tid === activeTab);
@@ -2982,6 +2990,9 @@ function attachImageEditorUI(node) {
             state.multiAngle.azimuth = clamp(Math.round(Number(state.multiAngle.azimuth || 0)), -maxAz, maxAz);
         }
         if (!isAngleSupportedByBackend()) {
+            if (state.multiAngle && state.multiAngle.enabled) {
+                state.multiAngle.enabled = false;
+            }
             if (viewMode === "angle") viewMode = "edit";
             if (activeTab === "angle") {
                 activeTab = "layers";
@@ -8215,6 +8226,7 @@ function attachImageEditorUI(node) {
         });
         const enTxt = document.createElement("span");
         enTxt.textContent = "Enable Camera Angle on Run / Draft";
+        enRow.title = "Automatically turns OFF when switching to another tab (keeps saved angles)";
         enRow.append(enChk, enTxt);
         topSec.append(enRow);
 
@@ -8768,6 +8780,9 @@ function attachImageEditorUI(node) {
                     this.setSize([sw, sh]);
                 }
             }
+            if (activeTab !== "angle" && state.multiAngle && state.multiAngle.enabled) {
+                state.multiAngle.enabled = false;
+            }
             selectedLayerId = state.layers.length ? state.layers[state.layers.length - 1].id : null;
             selectedBBoxId = null;
             persistStateImmediate();
@@ -9003,6 +9018,9 @@ function attachImageEditorUI(node) {
         return origOnResize?.apply(this, arguments);
     };
 
+    if (activeTab !== "angle" && state.multiAngle && state.multiAngle.enabled) {
+        state.multiAngle.enabled = false;
+    }
     syncBackendBadge(false);
     syncToolbar();
     updateUndoButtons();
