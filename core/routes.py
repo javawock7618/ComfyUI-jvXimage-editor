@@ -67,9 +67,11 @@ def register_routes():
             "schedulers": schedulers,
             "available_backends": {
                 "qwen21": has_comfy_node("TextEncodeQwenImage21"),
+                "qwen_edit_2511": has_comfy_node("TextEncodeQwenImageEditPlus") or has_comfy_node("TextEncodeQwenImageEdit"),
                 "minimax_h3": has_comfy_node("MiniMaxH3ImageConditioning"),
                 "flux3_klein": has_comfy_node("ReferenceLatent"),
                 "ideogram_46": has_comfy_node("Ideogram4Scheduler") or has_comfy_node("ReferenceLatent"),
+            "moss_image": has_comfy_node("TextEncodeMOSSImageEdit") or has_comfy_node("CLIPTextEncode"),
             },
             "face_detector": get_face_detector_info(),
         })

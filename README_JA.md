@@ -4,7 +4,7 @@
 
 **複数の編集可能画像モデルに対応した、ComfyUI 向け「ほぼプロンプトレス」統合スタジオ・イメージエディタです。**
 
-**エディタ本体（UI＋画像処理基盤）とモデルコア（バックエンド）を完全分離**したモジュラー設計により、**MiniMax-H3-Image**、**Qwen-Image-2.1**、**Qwen-Image-Edit-2511**、**FLUX 3 Image Klein**、**Ideogram 4.6 dev** を、たった 1 本の `JVX_IMG_BACKEND` ケーブルを繋ぎ替えるだけで同じ直感 UI から扱えます。
+**エディタ本体（UI＋画像処理基盤）とモデルコア（バックエンド）を完全分離**したモジュラー設計により、**MiniMax-H3-Image**、**Qwen-Image-2.1**、**Qwen-Image-Edit-2511**、**FLUX 3 Image Klein**、**Ideogram 4.6 dev**、**MOSS-Image（T2I / Edit LoRA 自動切替）** を、たった 1 本の `JVX_IMG_BACKEND` ケーブルを繋ぎ替えるだけで同じ直感 UI から扱えます。
 
 > **補足：** このカスタムノードは **Gemini** で作成しました。
 
@@ -37,6 +37,7 @@
 | **`jvX Backend: Qwen-Image-Edit-2511`** | `TextEncodeQwenImageEditPlus` | `4 steps` / Draft `0.25倍, 2 steps`, `CFG 1.0`, `16px` 倍数, `0.5〜2 MP`, `Coords Only` | 最大 3 枚参照（`Picture 1..3`）、Per-BBox Crop 編集、**Multiple-Angles LoRA (`<sks>`) によるネイティブ 360° カメラアングル対応**。 |
 | **`jvX Backend: FLUX 3 Image Klein`** | `CLIPTextEncode` ＋ `ReferenceLatent` ＋ `ConditioningZeroOut` | `16 steps` / Draft `0.25倍, 3 steps`, `CFG 1.0`, `16px` 倍数, `0.5〜2 MP`, `Coords Only` | 最大 10 枚参照（32ch 1/16 FLUX.2 VAE）、ネイティブ 0〜1000 JSON BBox 1 パス編集（`image 1..N`）＆ `guidance` 対応。 |
 | **`jvX Backend: Ideogram 4.6 dev`** | `CLIPTextEncode` ＋ `ReferenceLatent` ＋ `Ideogram4Scheduler` | `12 steps` / Draft `0.25倍, 4 steps`, `CFG 1.0`, `32px` 倍数, `1〜8 MP`, `Coords Only` | 最大 5 枚参照（`image 1..5`）、**MagicPrompt LoRA（`Ideogram46MagicPrompt` CLIP 専用自動適用）**、**H3 準拠のネイティブ 360° カメラアングル**、CFG フリー 12 ステップ（`mu=1.25, std=2.25, alpha=0.25`）、任意 `Ideogram46Snapback` 対応。 |
+| **`jvX Backend: MOSS-Image`** | `CLIPTextEncode`（T2I） / `TextEncodeMOSSImageEdit`（Edit） | `30 steps` / Draft `0.25倍, 8 steps`, `CFG 3.0`, `16px` 倍数, `0.5〜2 MP`, `Coords Only` | **T2I / Edit LoRA 自動切替**：空キャンバス時はベースモデル単体（任意 SLG）で生成、画像編集時はクローンモデルへ `moss_image_edit_lora*` を自動適用し最大 4 枚参照（`image 1..4`）で編集。 |
 | **未接続（`Canvas Only`）** | なし | — | AI を使わない純粋なレイヤー合成・Camera RAW 現像・OS フォント描画・マスク出力ノードとして動作。 |
 
 ---
@@ -109,7 +110,8 @@ ComfyUI-jvXimage-editor/
 │   ├── qwen21.py             # Qwen-Image-2.1 アダプタ (TextEncodeQwenImage21)
 │   ├── qwen_edit_2511.py     # Qwen-Image-Edit-2511 アダプタ (TextEncodeQwenImageEditPlus ＋ 360° Multi-Angle LoRA)
 │   ├── flux3_klein.py        # FLUX 3 Image Klein (5.6B) アダプタ (CLIPTextEncode + ReferenceLatent)
-│   └── ideogram_46.py        # Ideogram 4.6 dev (9.3B) アダプタ (Ideogram4Scheduler + ReferenceLatent + Snapback)
+│   ├── ideogram_46.py        # Ideogram 4.6 dev (9.3B) アダプタ (Ideogram4Scheduler + ReferenceLatent + Snapback)
+│   └── moss_image.py         # MOSS-Image (5B) 統合 T2I ＋ 自動 Edit-LoRA アダプタ (TextEncodeMOSSImageEdit)
 └── web/
     └── jvx_image_editor.js   # モデル自動認識対応スタジオ UI (Nodes 2.0 / 1.0 完全対応)
 ```

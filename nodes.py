@@ -16,6 +16,7 @@ from .backends import (
     Ideogram46Backend,
     ImageEditorBackend,
     MiniMaxH3ImageBackend,
+    MossImageBackend,
     QwenEdit2511Backend,
     QwenImage21Backend,
 )
@@ -66,10 +67,12 @@ from .core.utils import (
     LORA_AUTO_CHOICE,
     MAGIC_PROMPT_LORA_AUTO_CHOICE,
     MAX_CANVAS_DIM,
+    MOSS_EDIT_LORA_AUTO_CHOICE,
     MULTI_ANGLE_LORA_AUTO_CHOICE,
     contains_non_ascii,
     emit_editor_status,
     get_magic_prompt_lora_choices,
+    get_moss_edit_lora_choices,
     get_multi_angle_lora_choices,
     get_outpaint_lora_choices,
     load_pil_rgba,
@@ -287,6 +290,54 @@ class jvX_Backend_Ideogram46:
                 magic_prompt_lora=magic_prompt_lora,
                 magic_prompt_strength=float(magic_prompt_strength),
                 use_snapback=bool(use_snapback),
+            ),
+        )
+
+
+class jvX_Backend_MossImage:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+            },
+            "optional": {
+                "edit_lora": (get_moss_edit_lora_choices(), {"default": MOSS_EDIT_LORA_AUTO_CHOICE}),
+                "edit_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "edit_format": (["Moss-Image-Edit", "ai-toolkit"], {"default": "Moss-Image-Edit"}),
+                "image_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "use_slg_t2i": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    RETURN_TYPES = ("JVX_IMG_BACKEND",)
+    RETURN_NAMES = ("backend",)
+    FUNCTION = "create_backend"
+    CATEGORY = "jvX / jvXimage-editor / Backends"
+
+    def create_backend(
+        self,
+        model,
+        clip,
+        vae,
+        edit_lora=MOSS_EDIT_LORA_AUTO_CHOICE,
+        edit_lora_strength=1.0,
+        edit_format="Moss-Image-Edit",
+        image_strength=1.0,
+        use_slg_t2i=False,
+    ):
+        return (
+            MossImageBackend(
+                model=model,
+                clip=clip,
+                vae=vae,
+                edit_lora=edit_lora,
+                edit_lora_strength=float(edit_lora_strength),
+                edit_format=str(edit_format or "Moss-Image-Edit"),
+                image_strength=float(image_strength),
+                use_slg_t2i=bool(use_slg_t2i),
             ),
         )
 
@@ -1704,6 +1755,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_Backend_MiniMaxH3": jvX_Backend_MiniMaxH3,
     "jvX_Backend_Flux3Klein": jvX_Backend_Flux3Klein,
     "jvX_Backend_Ideogram46": jvX_Backend_Ideogram46,
+    "jvX_Backend_MossImage": jvX_Backend_MossImage,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1713,4 +1765,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_Backend_MiniMaxH3": "jvX Backend: MiniMax-H3-Image",
     "jvX_Backend_Flux3Klein": "jvX Backend: FLUX 3 Image Klein",
     "jvX_Backend_Ideogram46": "jvX Backend: Ideogram 4.6 dev",
+    "jvX_Backend_MossImage": "jvX Backend: MOSS-Image",
 }

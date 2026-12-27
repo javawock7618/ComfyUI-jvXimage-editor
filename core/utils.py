@@ -932,3 +932,109 @@ def resolve_magic_prompt_lora_clip(clip, lora_choice: str, strength_clip: float,
     except Exception as e:
         print(f"[ComfyUI-jvXimage-editor] Failed to apply MagicPrompt LoRA '{target_lora}' ({e}); skipping.")
         return None, False, "OFF (load error)"
+MOSS_EDIT_LORA_AUTO_CHOICE = "auto (detect MOSS edit LoRA)"
+MOSS_EDIT_LORA_UPSTREAM_CHOICE = "upstream (already loaded in model)"
+MOSS_EDIT_LORA_NONE_CHOICE = "none (base model / T2I only)"
+
+_MOSS_EDIT_LORA_CACHE = {}
+
+
+def get_moss_edit_lora_choices() -> list:
+    choices = [
+        MOSS_EDIT_LORA_AUTO_CHOICE,
+        MOSS_EDIT_LORA_UPSTREAM_CHOICE,
+        MOSS_EDIT_LORA_NONE_CHOICE,
+    ]
+    if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
+        try:
+            choices.extend(list(folder_paths.get_filename_list("loras")))
+        except Exception:
+            pass
+    return choices
+
+
+def _auto_find_moss_edit_lora_name() -> str:
+    if folder_paths is None or not hasattr(folder_paths, "get_filename_list"):
+        return ""
+    try:
+        all_loras = list(folder_paths.get_filename_list("loras"))
+    except Exception:
+        return ""
+    candidates = []
+    for name in all_loras:
+        low = str(name).replace("\\", "/").lower()
+        if "moss" not in low or "edit" not in low:
+            continue
+        score = (
+            2 if ("moss_image_edit" in low or "moss-image-edit" in low) else 1,
+            1 if "rank" in low or "64" in low else 0,
+            -len(low),
+        )
+        candidates.append((score, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def resolve_moss_edit_lora_model(model, lora_choice: str, strength_model: float):
+    """Return (work_model, edit_lora_active: bool, label: str) for MOSS-Image-Edit LoRA.
+    Never mutates the original `model` (ComfyUI loads LoRA onto a cloned ModelPatcher)."""
+    choice = str(lora_choice or MOSS_EDIT_LORA_AUTO_CHOICE).strip()
+    strength = float(strength_model if strength_model is not None else 1.0)
+
+    if choice == MOSS_EDIT_LORA_NONE_CHOICE or abs(strength) < 1e-4 or model is None:
+        return model, False, "OFF (base model)"
+
+    if choice == MOSS_EDIT_LORA_UPSTREAM_CHOICE:
+        return model, True, "upstream"
+
+    target_lora = (
+        _auto_find_moss_edit_lora_name()
+        if choice in ("", MOSS_EDIT_LORA_AUTO_CHOICE)
+        else choice
+    )
+    if not target_lora:
+        print(
+            "[ComfyUI-jvXimage-editor] No matching MOSS-Image-Edit LoRA found in models/loras; "
+            "running Edit with base model."
+        )
+        return model, False, "OFF (not found)"
+
+    if folder_paths is None:
+        return model, False, "OFF (unavailable)"
+
+    try:
+        import comfy.sd as comfy_sd
+        import comfy.utils as comfy_utils
+    except Exception:
+        comfy_sd = getattr(comfy, "sd", None) if comfy is not None else None
+        comfy_utils = getattr(comfy, "utils", None) if comfy is not None else None
+
+    if comfy_sd is None or comfy_utils is None:
+        return model, False, "OFF (comfy.sd unavailable)"
+
+    lora_path = folder_paths.get_full_path("loras", target_lora)
+    if not lora_path or not os.path.isfile(lora_path):
+        print(f"[ComfyUI-jvXimage-editor] MOSS-Image-Edit LoRA file not found ({target_lora}); using base model.")
+        return model, False, "OFF (missing)"
+
+    try:
+        try:
+            mtime = os.path.getmtime(lora_path)
+        except Exception:
+            mtime = 0.0
+        cache_key = (os.path.abspath(lora_path), mtime)
+        lora_sd = _MOSS_EDIT_LORA_CACHE.get(cache_key)
+        if lora_sd is None:
+            lora_sd = comfy_utils.load_torch_file(lora_path, safe_load=True)
+            if len(_MOSS_EDIT_LORA_CACHE) >= 4:
+                _MOSS_EDIT_LORA_CACHE.clear()
+            _MOSS_EDIT_LORA_CACHE[cache_key] = lora_sd
+        patched_model, _ = comfy_sd.load_lora_for_models(model, None, lora_sd, strength, 0.0)
+        short_lbl = f"{os.path.basename(target_lora)} ({strength:.2f})"
+        print(f"[ComfyUI-jvXimage-editor] Loaded MOSS-Image-Edit LoRA (model-only): {short_lbl}")
+        return patched_model, True, short_lbl
+    except Exception as e:
+        print(f"[ComfyUI-jvXimage-editor] Failed to apply MOSS-Image-Edit LoRA '{target_lora}' ({e}); using base model.")
+        return model, False, "OFF (load error)"

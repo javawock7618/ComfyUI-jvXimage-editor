@@ -74,6 +74,28 @@ const BACKEND_PROFILES = {
         maxDim: 4096,
         draftScale: 0.25,
         draftSteps: 3,
+        maxAzimuth: 45,
+        minElevation: -60,
+        maxElevation: 90,
+        angleMode: "pan_outpaint",
+    },
+    qwen_edit_2511: {
+        id: "qwen_edit_2511",
+        nodeType: "jvX_Backend_QwenEdit2511",
+        name: "Qwen-Image-Edit-2511",
+        short: "Qwen 2511",
+        color: "#10b981",
+        steps: 4,
+        cfg: 1.0,
+        sampler: "euler",
+        scheduler: "simple",
+        multiple: 16,
+        guideMode: "coords",
+        supportsNegative: true,
+        mpPresets: [0.5, 1.0, 1.5, 2.0],
+        maxDim: 4096,
+        draftScale: 0.25,
+        draftSteps: 2,
         maxAzimuth: 180,
         minElevation: -60,
         maxElevation: 90,
@@ -118,10 +140,10 @@ const BACKEND_PROFILES = {
         maxDim: 4096,
         draftScale: 0.25,
         draftSteps: 3,
-        maxAzimuth: 180,
+        maxAzimuth: 45,
         minElevation: -60,
         maxElevation: 90,
-        angleMode: "native_360",
+        angleMode: "pan_outpaint",
     },
     ideogram_46: {
         id: "ideogram_46",
@@ -145,6 +167,28 @@ const BACKEND_PROFILES = {
         maxElevation: 90,
         angleMode: "native_360",
     },
+    moss_image: {
+        id: "moss_image",
+        nodeType: "jvX_Backend_MossImage",
+        name: "MOSS-Image (T2I / Edit LoRA)",
+        short: "MOSS-Image",
+        color: "#22c55e",
+        steps: 30,
+        cfg: 3.0,
+        sampler: "euler",
+        scheduler: "simple",
+        multiple: 16,
+        guideMode: "coords",
+        supportsNegative: true,
+        mpPresets: [0.5, 1.0, 1.5, 2.0],
+        maxDim: 4096,
+        draftScale: 0.25,
+        draftSteps: 8,
+        maxAzimuth: 45,
+        minElevation: -60,
+        maxElevation: 90,
+        angleMode: "pan_outpaint",
+    },
     canvas_only: {
         id: "canvas_only",
         nodeType: "",
@@ -162,7 +206,7 @@ const BACKEND_PROFILES = {
         maxDim: 8192,
         draftScale: 0.25,
         draftSteps: 1,
-        maxAzimuth: 180,
+        maxAzimuth: 45,
         minElevation: -60,
         maxElevation: 90,
         angleMode: "none",
@@ -1853,7 +1897,6 @@ function defaultState() {
             negative: "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
             guideMode: "auto",
             bboxExecMode: "auto",
-            harmonizeMode: "auto",
             regionalConditioning: true,
             autoExpandBBox: true,
             translateToEn: false,
@@ -2753,7 +2796,7 @@ function attachImageEditorUI(node) {
     const btnAngleView = document.createElement("button");
     btnAngleView.className = "jvx-ie-btn";
     btnAngleView.textContent = "🎥 Angle (Beta)";
-    btnAngleView.title = "Interactive 3D Camera Angle (Beta • Full 360° • 2-Step VL 3D Inference)";
+    btnAngleView.title = "Interactive 3D Camera Angle (Beta • MiniMax-H3 / Qwen 2511 Recommended)";
     btnAngleView.addEventListener("click", () => {
         if (viewMode === "angle") {
             viewMode = "edit";
@@ -2918,7 +2961,7 @@ function attachImageEditorUI(node) {
         backendPill.style.borderColor = prof.color;
         backendPill.style.color = prof.color;
         backendPill.title = `Connected Backend: ${prof.name} (click to open Sampler settings)`;
-        const maxAz = Number(prof.maxAzimuth || 180);
+        const maxAz = Number(prof.maxAzimuth || 45);
         if (state.multiAngle && Math.abs(Number(state.multiAngle.azimuth || 0)) > maxAz) {
             state.multiAngle.azimuth = clamp(Math.round(Number(state.multiAngle.azimuth || 0)), -maxAz, maxAz);
         }
@@ -3538,16 +3581,6 @@ function attachImageEditorUI(node) {
     const textPopTitle = document.createElement("span");
     textPopTitle.style.flex = "1";
     textPopTitle.textContent = "Edit Text Layer";
-    const textPopActionSel = document.createElement("select");
-    textPopActionSel.className = "jvx-ie-select";
-    textPopActionSel.style.cssText = "width:auto;padding:1px 4px;font-size:10px;";
-    textPopActionSel.title = "Add: overlay text on image | Edit: erase underlying text first, then place new text";
-    for (const [av, atxt] of [["add", "Add"], ["edit", "Edit"]]) {
-        const o = document.createElement("option");
-        o.value = av;
-        o.textContent = atxt;
-        textPopActionSel.append(o);
-    }
     const textPopModeSel = document.createElement("select");
     textPopModeSel.className = "jvx-ie-select";
     textPopModeSel.style.cssText = "width:auto;padding:1px 4px;font-size:10px;";
@@ -3561,7 +3594,7 @@ function attachImageEditorUI(node) {
     textPopClose.className = "jvx-ie-icon-btn";
     textPopClose.textContent = "×";
     textPopClose.title = "Close (Esc)";
-    textPopHead.append(textPopBadge, textPopTitle, textPopActionSel, textPopModeSel, textPopClose);
+    textPopHead.append(textPopBadge, textPopTitle, textPopModeSel, textPopClose);
 
     const textPopTa = document.createElement("textarea");
     textPopTa.className = "jvx-ie-bbox-pop-ta";
@@ -3599,7 +3632,6 @@ function attachImageEditorUI(node) {
         if (!layer || layer.type !== "text") return;
         closeBBoxPromptPopover();
         editingTextLayerId = layer.id;
-        textPopActionSel.value = layer.action || "add";
         textPopModeSel.value = layer.renderMode || "ai_blend";
         textPopTa.value = layer.text != null ? layer.text : "Text";
 
@@ -3632,14 +3664,6 @@ function attachImageEditorUI(node) {
         l.name = firstLine ? `Text: ${firstLine.slice(0, 24)}` : "Text Layer";
         measureTextLayerMetrics(l);
         persistState();
-        renderCanvas();
-    });
-    textPopActionSel.addEventListener("change", () => {
-        const l = state.layers.find((x) => x.id === editingTextLayerId && x.type === "text");
-        if (!l) return;
-        l.action = textPopActionSel.value;
-        persistState();
-        renderSidebar();
         renderCanvas();
     });
     textPopModeSel.addEventListener("change", () => {
@@ -3857,7 +3881,7 @@ function attachImageEditorUI(node) {
         if (activeTab !== "angle") return;
         const ma = state.multiAngle;
         const prof = getActiveBackendProfile();
-        const maxAz = Number(prof.maxAzimuth || 180);
+        const maxAz = Number(prof.maxAzimuth || 45);
         const az = clamp(Math.round(Number(ma.azimuth || 0)), -maxAz, maxAz);
         const el = clamp(Math.round(Number(ma.elevation || 0)), -60, 90);
         const dist = Number(clamp(Number(ma.distance ?? 1.0), 0.35, 2.50).toFixed(2));
@@ -3932,7 +3956,7 @@ function attachImageEditorUI(node) {
         actx.clearRect(0, 0, sw, sh);
 
         const prof = getActiveBackendProfile();
-        const maxAz = Number(prof.maxAzimuth || 180);
+        const maxAz = Number(prof.maxAzimuth || 45);
         const ma = state.multiAngle;
         const azDeg = clamp(Number(ma.azimuth || 0), -maxAz, maxAz);
         const elDeg = clamp(Number(ma.elevation || 0), -60, 90);
@@ -3940,7 +3964,7 @@ function attachImageEditorUI(node) {
         const zoomPct = Math.round((1.0 / dist) * 100);
 
         angleTopLeft.innerHTML = `<span class="jvx-ie-beta-pill">BETA</span><span>3D Camera View • Drag: Orbit (±${maxAz}°) / Tilt (-60°..+90°) • Wheel: Zoom</span>`;
-        angleTopRight.innerHTML = `<span style="color:#d8b4fe;font-weight:700;">★ Full 360° • 2-Step VL Inference</span><span style="color:${prof.color};font-weight:700;">● ${prof.short}</span>`;
+        angleTopRight.innerHTML = `<span style="color:#d8b4fe;font-weight:700;">★ MiniMax-H3 / Ideogram 4.6 / Qwen 2511 Recommended</span><span style="color:${prof.color};font-weight:700;">● ${prof.short}</span>`;
         angleHudVals.textContent = `Az ${azDeg >= 0 ? "+" : ""}${Math.round(azDeg)}° • El ${elDeg >= 0 ? "+" : ""}${Math.round(elDeg)}° • Zoom ${zoomPct}%`;
 
         const cx = sw * 0.5;
@@ -4186,7 +4210,7 @@ function attachImageEditorUI(node) {
             state.multiAngle.enabled = true;
         }
         const prof = getActiveBackendProfile();
-        const maxAz = Number(prof.maxAzimuth || 180);
+        const maxAz = Number(prof.maxAzimuth || 45);
         if (angleDrag.mode === "orbit") {
             let nextAz = angleDrag.origAz - dx * 0.50;
             if (maxAz >= 180) {
@@ -4243,7 +4267,7 @@ function attachImageEditorUI(node) {
     const tabDefs = [
         ["layers", "Layers", paneLayers, "Manage BG, Image/RAW, Paint, Text, and BBox layers"],
         ["prompts", "Prompt", panePrompts, "Global prompt, negative prompt, and BBox/regional options"],
-        ["angle", "Angle", paneAngle, "3D Camera Angle (Beta • Full 360° • 2-Step VL 3D Inference)"],
+        ["angle", "Angle", paneAngle, "3D Camera Angle (Beta • MiniMax-H3 / Qwen 2511 Recommended)"],
         ["color", "Color", paneColor, "Output finishing color grading (real-time Compare preview & final output)"],
         ["sampler", "Sampler", paneSampler, "Canvas output size, Full Run sampler, and Draft preview"],
     ];
@@ -4519,7 +4543,6 @@ function attachImageEditorUI(node) {
             strokeWidth: Math.max(1, Math.round(fontSize * 0.06)),
             bgColor: "#000000",
             bgOpacity: 0.0,
-            action: "add",
             renderMode: "ai_blend",
             natW: 200,
             natH: 90,
@@ -6277,9 +6300,8 @@ function attachImageEditorUI(node) {
                 if (l.type === "paint") {
                     sub.textContent = `Paint • ${opPct}%`;
                 } else if (l.type === "text") {
-                    const actTag = (l.action || "add") === "edit" ? "Edit • " : "";
                     const rmLabel = (l.renderMode || "ai_blend") === "direct_overlay" ? "Direct" : "AI Blend";
-                    sub.textContent = `${actTag}${rmLabel} • ${Math.round(Number(l.fontSize) || 64)}px`;
+                    sub.textContent = `${rmLabel} • ${Math.round(Number(l.fontSize) || 64)}px`;
                 } else {
                     const dimStr = (l.natW && l.natH) ? `${l.natW}×${l.natH}` : "Image";
                     sub.textContent = `${dimStr} • ${opPct}%`;
@@ -6804,36 +6826,6 @@ function attachImageEditorUI(node) {
                 });
                 ta.addEventListener("change", () => renderSidebar());
                 txtSec.append(ta);
-
-                // Text Action (Add vs Edit / Erase & Replace Underlying Text)
-                const actField = document.createElement("div");
-                actField.className = "jvx-ie-field";
-                const actLb = document.createElement("label");
-                actLb.className = "jvx-ie-label";
-                actLb.textContent = "Text Action";
-                const actSel = document.createElement("select");
-                actSel.className = "jvx-ie-select";
-                actSel.title = "Add: overlay new text directly | Edit: auto-erase underlying image text first, then place/blend new text (no BBox needed)";
-                for (const [av, atxt] of [
-                    ["add", "Add (Overlay Text)"],
-                    ["edit", "Edit (Erase & Replace Underlying Text)"],
-                ]) {
-                    const o = document.createElement("option");
-                    o.value = av;
-                    o.textContent = atxt;
-                    if ((selLayer.action || "add") === av) o.selected = true;
-                    actSel.append(o);
-                }
-                actSel.addEventListener("change", () => {
-                    pushUndo();
-                    selLayer.action = actSel.value;
-                    if (editingTextLayerId === selLayer.id) textPopActionSel.value = actSel.value;
-                    persistState();
-                    renderSidebar();
-                    renderCanvas();
-                });
-                actField.append(actLb, actSel);
-                txtSec.append(actField);
 
                 // Render Mode (AI Blend vs Direct Overlay)
                 const rmField = document.createElement("div");
@@ -7489,9 +7481,7 @@ function attachImageEditorUI(node) {
             ? state.prompt.bboxExecMode
             : "auto";
         state.prompt.bboxExecMode = curExec;
-        const autoExecDesc = (_bp.id === "minimax_h3" || _bp.id === "ideogram_46")
-            ? "Per-BBox Crop"
-            : (_bp.id === "flux3_klein" ? "Per-BBox Crop for Ref / JSON for Text" : "Single-Pass");
+        const autoExecDesc = (_bp.id === "minimax_h3" || _bp.id === "qwen_edit_2511" || _bp.id === "ideogram_46" || _bp.id === "moss_image") ? "Per-BBox Crop" : "Single-Pass";
         for (const [v, txt] of [
             ["auto", `Auto (${autoExecDesc})`],
             ["single", "Single-Pass (1 Sample All BBoxes)"],
@@ -7502,42 +7492,13 @@ function attachImageEditorUI(node) {
             if (curExec === v) o.selected = true;
             exSel.append(o);
         }
-        exSel.title = "Auto: MiniMax H3 & Ideogram 4.6 use isolated Per-BBox Crop; FLUX 3 uses Per-BBox Crop for Ref/Remove/Replace and 1-pass JSON BBox for text-only additions; Qwen 2.1 uses 1-pass Regional Conditioning (2-stage for Global+BBox).";
+        exSel.title = "Auto: FLUX 3 uses 1-pass native JSON BBox; Qwen 2.1 uses 1-pass for BBox-only and 2-stage for Global+BBox; MiniMax H3 uses isolated Per-BBox Crop. Single-Pass forces 1 sampling pass for all models.";
         exSel.addEventListener("change", () => {
             state.prompt.bboxExecMode = exSel.value;
             persistState();
         });
         fExec.append(exLb, exSel);
         bSec.append(fExec);
-
-        const fHarm = document.createElement("div");
-        fHarm.className = "jvx-ie-field";
-        const hmLb = document.createElement("label");
-        hmLb.textContent = "Final Harmonize (Post-BBox)";
-        const hmSel = document.createElement("select");
-        hmSel.className = "jvx-ie-select";
-        const curHarm = ["auto", "subtle", "strong", "off"].includes(state.prompt.harmonizeMode)
-            ? state.prompt.harmonizeMode
-            : "auto";
-        state.prompt.harmonizeMode = curHarm;
-        for (const [v, txt] of [
-            ["auto", "Auto (Relight + Shadow + Light-Wrap)"],
-            ["subtle", "Subtle (Gentle Light-Wrap & Tone)"],
-            ["strong", "Strong (Deep Relight + Cast Shadows)"],
-            ["off", "Off (Raw BBox Stitch)"],
-        ]) {
-            const o = document.createElement("option");
-            o.value = v; o.textContent = txt;
-            if (curHarm === v) o.selected = true;
-            hmSel.append(o);
-        }
-        hmSel.title = "After all BBoxes are placed, unifies directional lighting, color temperature, optical silhouette light-wrap, and grounded cast shadows while keeping unedited background pixels sharp.";
-        hmSel.addEventListener("change", () => {
-            state.prompt.harmonizeMode = hmSel.value;
-            persistState();
-        });
-        fHarm.append(hmLb, hmSel);
-        bSec.append(fHarm);
 
         const trRunRow = document.createElement("label");
         trRunRow.className = "jvx-ie-row";
@@ -7915,7 +7876,7 @@ function attachImageEditorUI(node) {
         dSec.className = "jvx-ie-sec";
         const dScale = clamp(Number(state.draft.scale ?? 0.25), 0.25, 1.0);
         const dMult = Math.max(curMult, activeProf.multiple || 8, 16);
-        const dMinSide = (activeProf.id === "minimax_h3" || activeProf.id === "ideogram_46") ? 256 : 64;
+        const dMinSide = (activeProf.id === "minimax_h3" || activeProf.id === "qwen_edit_2511" || activeProf.id === "ideogram_46" || activeProf.id === "moss_image") ? 256 : 64;
         const calcDraftBadgeDims = (cw0, ch0) => {
             const ar0 = cw0 / Math.max(1, ch0);
             let iw = cw0 * dScale;
@@ -8161,7 +8122,7 @@ function attachImageEditorUI(node) {
         }
         const ma = state.multiAngle;
         const prof = getActiveBackendProfile();
-        const maxAz = Number(prof.maxAzimuth || 180);
+        const maxAz = Number(prof.maxAzimuth || 45);
         ma.azimuth = clamp(Math.round(Number(ma.azimuth || 0)), -maxAz, maxAz);
         ma.elevation = clamp(Math.round(Number(ma.elevation || 0)), -60, 90);
         ma.distance = Number(clamp(Number(ma.distance ?? 1.0), 0.35, 2.50).toFixed(2));
@@ -8187,7 +8148,7 @@ function attachImageEditorUI(node) {
         recBanner.innerHTML = `
             <div class="jvx-ie-h3-rec-head">
                 <span class="jvx-ie-beta-pill">BETA</span>
-                <span>Full 360° • All Backends (2-Step VL)</span>
+                <span>MiniMax-H3 / Ideogram 4.6 / Qwen 2511 Recommended</span>
             </div>
         `;
         topSec.append(recBanner);
@@ -8424,9 +8385,7 @@ function attachImageEditorUI(node) {
             renderAnglePane();
         });
         gmField.append(gmLb, gmRng);
-        if (prof.angleMode !== "native_360") {
-            cSec.append(gmField);
-        }
+        cSec.append(gmField);
 
         const hintField = document.createElement("div");
         hintField.className = "jvx-ie-field";
