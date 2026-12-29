@@ -486,22 +486,9 @@ def run_face_detailer(
     primary_tag = backend.format_ref_tag(1)
     ref_tag = backend.format_ref_tag(2)
     work_mult = max(16, int(caps.default_multiple))
-    if caps.backend_id == "moss_image" and int(steps) < 12:
-        print(f"[ComfyUI-jvXimage-editor] Face Detailer skipped on MOSS-Image (steps={steps} < 12).")
-        return pil_img, ""
     work_size = snap_dim(max(768, min(1024, int(caps.min_crop_long or 768))), work_mult, 512, 1024)
-    if fd_denoise < 0.995:
-        fd_steps = (
-            max(10, int(round(float(steps) * 0.75)))
-            if caps.backend_id == "moss_image"
-            else max(4, int(round(float(steps) * 0.75)))
-        )
-    else:
-        fd_steps = (
-            max(10, int(round(float(steps) * 0.65)))
-            if caps.backend_id == "moss_image"
-            else max(2, int(round(float(steps) * 0.5)))
-        )
+    fd_steps = max(1, int(round(float(steps) * 0.5)))
+    fd_cfg = float(caps.force_cfg) if getattr(caps, "force_cfg", None) is not None else float(cfg)
 
     def _encode_crop_img2img_latent(crop_t, base_lat_dict):
         """Encode the work_size-aligned face crop through backend.vae so low denoise (< 1.0) refines
@@ -661,7 +648,7 @@ def run_face_detailer(
                 enc_resolution=work_size,
                 seed=(int(seed) + 701 + f_idx * 13) & 0xFFFFFFFFFFFFFFFF,
                 steps=fd_steps,
-                cfg=cfg,
+                cfg=fd_cfg,
                 sampler_name=sampler_name,
                 scheduler=scheduler,
                 denoise=use_denoise,
@@ -692,6 +679,6 @@ def run_face_detailer(
     d_min = min(used_denoises) if used_denoises else fd_denoise
     d_max = max(used_denoises) if used_denoises else fd_denoise
     denoise_str = f"{d_max:.2f}" if abs(d_max - d_min) < 1e-4 else f"{d_min:.2f}..{d_max:.2f}"
-    summary = f"[Face Detailer ({det_label}, {fd_steps} steps, denoise={denoise_str}) • enhanced {enhanced_count} face(s): {', '.join(detail_notes)}]"
+    summary = f"[Face Detailer ({det_label}, {fd_steps} steps, cfg={fd_cfg:.2f}, denoise={denoise_str}) • enhanced {enhanced_count} face(s): {', '.join(detail_notes)}]"
     print(f"[ComfyUI-jvXimage-editor] {summary}")
     return Image.fromarray(working_rgb, mode="RGB"), summary

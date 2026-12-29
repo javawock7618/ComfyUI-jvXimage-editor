@@ -38,7 +38,7 @@ Instead of wiring dozens of nodes and writing fragile long prompts for every mod
 | **`jvX Backend: Qwen-Image-Edit-2511`** | `TextEncodeQwenImageEditPlus` | `4 steps` / Draft `0.25x, 2 steps`, `CFG 1.0`, `16px` multiple, `0.5–2 MP`, `Coords Only` | Up to 3 ref images (`Picture 1..3`), Per-BBox Crop editing, **Native 360° Camera Angle via Multiple-Angles LoRA (`<sks>`)**. |
 | **`jvX Backend: FLUX 3 Image Klein`** | `CLIPTextEncode` + `ReferenceLatent` + `ConditioningZeroOut` | `16 steps` / Draft `0.25x, 3 steps`, `CFG 1.0`, `16px` multiple, `0.5–2 MP`, `Coords Only` | Up to 10 ref latents (32ch 1/16 FLUX.2 VAE), native 0–1000 JSON BBox 1-pass editing (`image 1..N`), & `guidance`. |
 | **`jvX Backend: Ideogram 4.6 dev`** | `CLIPTextEncode` + `ReferenceLatent` + `Ideogram4Scheduler` | `12 steps` / Draft `0.25x, 4 steps`, `CFG 1.0`, `32px` multiple, `1–8 MP`, `Coords Only` | Up to 5 ref images (`image 1..5`), **MagicPrompt LoRA (`Ideogram46MagicPrompt` CLIP-only auto-expansion; automatically bypassed during Face Detailer)**, **360° native Camera Angle (H3-compatible)**, CFG-free 12-step flow (`mu=1.25, std=2.25, alpha=0.25`), & optional `Ideogram46Snapback`. |
-| **`jvX Backend: MOSS-Image`** | `CLIPTextEncode` (T2I) / `TextEncodeMOSSImageEdit` (Edit) | `30 steps` / Draft `0.25x, 8 steps`, `CFG 4.0`, `16px` multiple, `0.5–2 MP`, `Coords Only` | **Auto-switching T2I + Edit LoRA**: runs clean base model on empty canvas (optional SLG) and automatically applies `moss_image_edit_lora*` on a cloned model with up to 4 ref images (`image 1..4`) when editing (3D Camera Angle disabled). |
+| **`jvX Backend: MOSS-Image`** | `CLIPTextEncode` (T2I) / `TextEncodeMOSSImageEdit` (Edit) | `25 steps` / Draft `0.25x, 8 steps`, `CFG 2.5`, `er_sde / simple`, `16px` multiple, `0.5–2 MP`, `Coords Only` | **Auto-switching T2I + Edit LoRA**: runs clean base model on empty canvas (optional SLG) and automatically applies `moss_image_edit_lora*` on a cloned model with up to 4 ref images (`image 1..4`) when editing (3D Camera Angle disabled). |
 | **Unconnected (`Canvas Only`)** | None | — | Runs as a standalone non-AI layer compositor, Camera RAW developer, OS font renderer, and mask generator. |
 
 ---
@@ -115,7 +115,7 @@ ComfyUI-jvXimage-editor/
 │   ├── qwen_edit_2511.py     # Qwen-Image-Edit-2511 adapter (TextEncodeQwenImageEditPlus + 360° Multi-Angle LoRA)
 │   ├── flux3_klein.py        # FLUX 3 Image Klein (5.6B) adapter (CLIPTextEncode + ReferenceLatent)
 │   ├── ideogram_46.py        # Ideogram 4.6 dev (9.3B) adapter (Ideogram4Scheduler + ReferenceLatent + Snapback)
-│   └── moss_image.py         # MOSS-Image (5B) unified T2I + auto Edit-LoRA adapter (TextEncodeMOSSImageEdit, CFG 4.0)
+│   └── moss_image.py         # MOSS-Image (5B) unified T2I + auto Edit-LoRA adapter (TextEncodeMOSSImageEdit, 25st / CFG 2.5 / er_sde+simple)
 └── web/
     └── jvx_image_editor.js   # Model-aware Studio UI (Nodes 2.0 & 1.0 compliant)
 ```
