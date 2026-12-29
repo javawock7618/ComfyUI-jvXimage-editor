@@ -35,8 +35,10 @@ from .core.face_detailer import detect_faces_rgb, run_face_detailer
 from .core.canvas import (
     apply_direct_overlay_text_layers,
     apply_text_layers,
+    build_normalized_sketch_input_pil,
     build_region_mask,
     compose_editor_canvas,
+    detect_paint_sketch_info,
     compute_text_layer_norm_bbox,
     draw_bboxes_on_pil,
     render_layout_preview_pil,
@@ -50,11 +52,14 @@ from .core.layout import (
     compute_cluster_crop_rect,
     compute_crop_work_dims,
     describe_crop_ambient_lighting,
+    detect_remove_target_auto,
     detect_turnaround_sheet_info,
     expand_bbox_prompt,
     extract_turnaround_rear_panel_pil,
     is_rear_view_prompt,
     is_tryon_bbox,
+    is_footwear_remove_target,
+    is_wearable_remove_target,
     partition_t2i_bboxes,
     preclear_remove_crop_rgb,
     prepare_isotropic_crop_pil,
@@ -488,6 +493,8 @@ class jvX_Image_Editor:
             applied_pre_output_color = True
 
         is_t2i = not has_canvas_content
+        sketch_info = detect_paint_sketch_info(state, cw, ch, exclude_layer_ids=deferred_ai_text_ids)
+        sketch_mode = str(sketch_info.get("mode") or "")
         composite_tensor = pil_to_tensor(pre_grade_before_pil)
         mask_tensor = torch.from_numpy(mask_np).unsqueeze(0)
 
@@ -537,6 +544,14 @@ class jvX_Image_Editor:
         )
         if not caps.supports_negative:
             negative_prompt = ""
+        elif sketch_mode in ("full_sketch", "local_sketch"):
+            anti_sketch_neg = (
+                "hand-drawn lines, sketch lines, pencil lines, marker strokes, gray lines, black outlines, "
+                "doodle overlay, lineart overlay, unfinished sketch"
+            )
+            if sketch_mode == "full_sketch":
+                anti_sketch_neg += ", blank white margin, empty white panel, split screen, vertical split border, white paper background"
+            negative_prompt = f"{negative_prompt}, {anti_sketch_neg}" if negative_prompt.strip() else anti_sketch_neg
 
         # Collect BBox-attached reference images (respecting backend max_ref_images)
         external_socket_refs = []
@@ -781,16 +796,29 @@ class jvX_Image_Editor:
             use_json_bbox=bool(caps.use_json_bbox_prompt),
             turnaround_info=turnaround_info,
             concise_tryon=(caps.backend_id == "moss_image"),
+            sketch_mode=sketch_mode,
+            sketch_info=sketch_info,
         )
         if is_t2i:
             image_list = list(extra_ref_tensors)
         else:
+            model_base_pil = (
+                build_normalized_sketch_input_pil(
+                    state=state,
+                    cw=cw,
+                    ch=ch,
+                    sketch_info=sketch_info,
+                    exclude_layer_ids=deferred_ai_text_ids,
+                )
+                if sketch_mode == "full_sketch"
+                else composite_pil
+            )
             if use_annotated_img and (not use_crop_edit_for_bboxes):
                 # Draw labels strictly INSIDE each box so top tabs never push the subject upward
-                strict_annotated_pil = draw_bboxes_on_pil(composite_pil, bboxes, inside_label=True)
+                strict_annotated_pil = draw_bboxes_on_pil(model_base_pil, bboxes, inside_label=True)
                 primary_img_tensor = pil_to_tensor(strict_annotated_pil)
             else:
-                primary_img_tensor = pil_to_tensor(composite_pil)
+                primary_img_tensor = pil_to_tensor(model_base_pil)
             image_list = [primary_img_tensor] + extra_ref_tensors
 
         eff_mult = max(
@@ -1197,8 +1225,52 @@ class jvX_Image_Editor:
                         for it in cl["items"]
                     )
 
+                    cl_items_eff = cl["items"]
+                    auto_rem_note = ""
+                    auto_rem_info = None
+                    if is_blank_remove_cl:
+                        auto_rem_info = detect_remove_target_auto(
+                            clip=getattr(backend, "clip", None),
+                            full_rgb_u8=working_rgb,
+                            cluster=cl,
+                            cw=out_w,
+                            ch=out_h,
+                            seed=used_seed + c_idx,
+                        )
+                        if auto_rem_info.get("target"):
+                            det_t = auto_rem_info["target"]
+                            cl_items_eff = [
+                                {**it_e, "bb": {**it_e["bb"], "prompt": det_t}}
+                                for it_e in cl["items"]
+                            ]
+                            auto_rem_note = (
+                                f"[Auto-Detect Remove ({auto_rem_info['source']}): "
+                                f"'{det_t}' ({auto_rem_info['kind']})]"
+                            )
+                            print(f"[ComfyUI-jvXimage-editor] {auto_rem_note}")
+                        elif auto_rem_info.get("source") == "opencv_boundary":
+                            auto_rem_note = "[Auto-Detect Remove (opencv_boundary): attached body/foreground detected -> skipping preclear]"
+                            print(f"[ComfyUI-jvXimage-editor] {auto_rem_note}")
+
+                    is_footwear_rem = is_remove_cl and (
+                        bool(auto_rem_info and auto_rem_info.get("is_footwear"))
+                        or any(
+                            is_footwear_remove_target(str(it_f["bb"].get("prompt") or ""))
+                            for it_f in cl_items_eff
+                        )
+                    )
+                    is_wearable_rem = is_remove_cl and (
+                        is_footwear_rem
+                        or bool(auto_rem_info and auto_rem_info.get("is_wearable"))
+                        or any(
+                            is_wearable_remove_target(str(it_w["bb"].get("prompt") or ""))
+                            for it_w in cl_items_eff
+                        )
+                    )
+                    use_preclear_initial = bool(is_blank_remove_cl and (not is_wearable_rem))
+
                     _, _, _, _, cx1, cy1, cx2, cy2 = compute_cluster_crop_rect(
-                        cl, out_w, out_h, is_remove=is_remove_cl
+                        cl, out_w, out_h, is_remove=is_remove_cl, expand_top_full=is_footwear_rem
                     )
                     crop_w = max(2, cx2 - cx1)
                     crop_h = max(2, cy2 - cy1)
@@ -1216,7 +1288,7 @@ class jvX_Image_Editor:
 
                     def _run_crop_pass(use_preclear: bool, seed_off: int):
                         r_bbs, c_extras, c_prompt = build_edit_cluster_prompt(
-                            cluster_items=cl["items"],
+                            cluster_items=cl_items_eff,
                             cx1=cx1,
                             cy1=cy1,
                             cx2=cx2,
@@ -1284,14 +1356,16 @@ class jvX_Image_Editor:
                         return g_u8, c_prompt, len(c_extras)
 
                     gen_resized, cluster_prompt, n_c_refs = _run_crop_pass(
-                        use_preclear=is_blank_remove_cl, seed_off=c_idx + 1
+                        use_preclear=use_preclear_initial, seed_off=c_idx + 1
                     )
                     if gen_resized is None:
                         continue
 
-                    # Safety fallback for targeted Remove: retry with structure-tensor preclear ONLY when
-                    # overall mean MAE < 4.5 AND 95th-percentile diff < 12.0 inside the BBox.
-                    if is_remove_cl and (not is_blank_remove_cl):
+                    # Safety fallback for direct Remove: retry ONLY when overall MAE < 4.5, P95 < 12.0,
+                    # AND P99 < 22.0 (avoids false fallback when a small target like shoes occupies <5% of a wide BBox).
+                    # For wearable/body-attached targets (shoes, heels, glasses, hat, lanyard, etc.), NEVER wipe the
+                    # whole BBox with preclear (which would erase the person's feet/face/body); retry with a fresh seed.
+                    if is_remove_cl and (not use_preclear_initial):
                         core_chk = np.zeros((crop_h, crop_w), dtype=bool)
                         for it_chk in cl["items"]:
                             bb_c = it_chk["bb"]
@@ -1307,17 +1381,28 @@ class jvX_Image_Editor:
                             )
                             core_mae = float(np.mean(pix_diff))
                             core_p95 = float(np.percentile(pix_diff, 95.0))
-                            if core_mae < 4.5 and core_p95 < 12.0:
-                                print(
-                                    f"[ComfyUI-jvXimage-editor] Targeted Remove had minimal change "
-                                    f"(MAE={core_mae:.2f}, P95={core_p95:.2f}); retrying Region {c_idx + 1} with pre-cleared inpaint cue."
-                                )
-                                gen_retry, p_retry, n_r_refs = _run_crop_pass(use_preclear=True, seed_off=c_idx + 101)
+                            core_p99 = float(np.percentile(pix_diff, 99.0))
+                            if core_mae < 4.5 and core_p95 < 12.0 and core_p99 < 22.0:
+                                if is_wearable_rem:
+                                    print(
+                                        f"[ComfyUI-jvXimage-editor] Wearable Targeted Remove had minimal change "
+                                        f"(MAE={core_mae:.2f}, P95={core_p95:.2f}, P99={core_p99:.2f}); "
+                                        f"retrying Region {c_idx + 1} with fresh seed (preserving body/feet without preclear)."
+                                    )
+                                    gen_retry, p_retry, n_r_refs = _run_crop_pass(use_preclear=False, seed_off=c_idx + 101)
+                                else:
+                                    print(
+                                        f"[ComfyUI-jvXimage-editor] Targeted Remove had minimal change "
+                                        f"(MAE={core_mae:.2f}, P95={core_p95:.2f}, P99={core_p99:.2f}); "
+                                        f"retrying Region {c_idx + 1} with pre-cleared inpaint cue."
+                                    )
+                                    gen_retry, p_retry, n_r_refs = _run_crop_pass(use_preclear=True, seed_off=c_idx + 101)
                                 if gen_retry is not None:
                                     gen_resized, cluster_prompt, n_c_refs = gen_retry, p_retry, n_r_refs
 
+                    _hdr_note = f" {auto_rem_note}" if auto_rem_note else ""
                     stage_log.append(
-                        f"[Region {c_idx + 1} ({crop_w}x{crop_h} -> {work_cw}x{work_ch}, refs={n_c_refs})]\n{cluster_prompt}"
+                        f"[Region {c_idx + 1} ({crop_w}x{crop_h} -> {work_cw}x{work_ch}, refs={n_c_refs}){_hdr_note}]\n{cluster_prompt}"
                     )
                     working_rgb, prev_core_mask = stitch_cluster_crop_onto_canvas(
                         working_rgb_u8=working_rgb,
@@ -1397,7 +1482,7 @@ class jvX_Image_Editor:
                     global_prompt_text=eff_global_text,
                 )
 
-            if (not is_t2i) and has_mask and (not eff_global_text):
+            if (not is_t2i) and (sketch_mode != "full_sketch") and has_mask and (not eff_global_text):
                 latent = backend.maybe_attach_noise_mask(latent, mask_np, target_w, target_h)
 
             final_decoded, after_pil, out_w, out_h = backend.sample_and_decode(
@@ -1425,6 +1510,7 @@ class jvX_Image_Editor:
             # user's drawn BBox are never overwritten or drifted.
             should_preserve_unmasked = (
                 (not is_t2i)
+                and (sketch_mode != "full_sketch")
                 and is_partial_mask
                 and (
                     preserve_mode == "always"
@@ -1440,7 +1526,7 @@ class jvX_Image_Editor:
                     feather_px=feather_px,
                 )
                 final_decoded = pil_to_tensor(after_pil)
-            elif (not is_t2i) and preserve_mode != "off" and (not (caps.use_json_bbox_prompt and has_mask)):
+            elif (not is_t2i) and (sketch_mode != "full_sketch") and preserve_mode != "off" and (not (caps.use_json_bbox_prompt and has_mask)):
                 after_pil = align_global_edit_pixel_shift(
                     orig_pil=composite_pil,
                     gen_pil=after_pil,

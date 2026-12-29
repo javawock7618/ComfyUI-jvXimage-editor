@@ -1,6 +1,18 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 
+function apiUrl(route) {
+    const normalized = String(route || "").startsWith("/") ? String(route) : `/${String(route || "")}`;
+    if (api && typeof api.apiURL === "function") return api.apiURL(normalized);
+    return `/api${normalized}`;
+}
+
+function fetchComfyApi(route, options) {
+    const normalized = String(route || "").startsWith("/") ? String(route) : `/${String(route || "")}`;
+    if (api && typeof api.fetchApi === "function") return api.fetchApi(normalized, options);
+    return fetch(`/api${normalized}`, options);
+}
+
 const EXT_NAME = "jvX_Image_Editor.Studio";
 const NODE_NAME = "jvX_Image_Editor";
 const PROP_KEY = "jvxImageEditorState";
@@ -594,7 +606,7 @@ function isVueNodesMode() {
     try {
         if (app?.ui?.settings?.getSettingValue?.("Comfy.VueNodes.Enabled")) return true;
     } catch {}
-    return Boolean(document.querySelector(".lg-node-widgets"));
+    return false;
 }
 
 function isLiveGraphNode(node) {
@@ -658,21 +670,25 @@ function ensureStyles() {
     const style = document.createElement("style");
     style.id = "jvx-image-editor-styles";
     style.textContent = `
-        /* Nodes 2.0 (Frontend 1.61+) DOM Widget Layout Override */
-        :has(> .lg-node-widgets > .lg-node-widget .jvx-ie-root) {
+        /* Nodes 2.0 (Frontend 1.61+ / Tailwind node-widget) DOM Widget Layout Override */
+        :has(> .lg-node-widgets > .lg-node-widget .jvx-ie-root),
+        :has(> [data-testid="node-widgets"] > [data-testid="node-widget"] .jvx-ie-root) {
             min-height: 0px !important;
         }
-        .lg-node-widgets:has(.jvx-ie-root) {
+        .lg-node-widgets:has(.jvx-ie-root),
+        [data-testid="node-widgets"]:has(.jvx-ie-root) {
             flex: 1 1 0% !important;
             min-height: 0px !important;
             width: 100% !important;
             gap: 0px !important;
             row-gap: 0px !important;
             padding: 0px !important;
+            margin: 0px !important;
             display: flex !important;
             flex-direction: column !important;
         }
-        .lg-node-widget:has(.jvx-ie-root) {
+        .lg-node-widget:has(.jvx-ie-root),
+        [data-testid="node-widget"]:has(.jvx-ie-root) {
             flex: 1 1 0% !important;
             height: auto !important;
             min-height: 0px !important;
@@ -683,15 +699,25 @@ function ensureStyles() {
             justify-content: flex-start !important;
             grid-template-rows: minmax(0px, 1fr) !important;
             overflow: hidden !important;
-            margin-top: 0px !important;
-            padding-top: 0px !important;
+            margin: 0px !important;
+            padding: 0px !important;
+            gap: 0px !important;
+            row-gap: 0px !important;
             display: flex !important;
             flex-direction: column !important;
+        }
+        .lg-node-widget:has(.jvx-ie-root) > *:not(:has(.jvx-ie-root)):not([data-slot-key]):not(:has([data-slot-key])),
+        [data-testid="node-widget"]:has(.jvx-ie-root) > *:not(:has(.jvx-ie-root)):not([data-slot-key]):not(:has([data-slot-key])) {
+            display: none !important;
         }
         .lg-node-widget:has(.jvx-ie-root) > :has(.jvx-ie-root),
         .lg-node-widget:has(.jvx-ie-root) > :has(.jvx-ie-root) > :has(.jvx-ie-root),
         .lg-node-widget:has(.jvx-ie-root) .dom-widget:has(.jvx-ie-root),
-        .lg-node-widget:has(.jvx-ie-root) div:has(> .jvx-ie-root) {
+        .lg-node-widget:has(.jvx-ie-root) div:has(> .jvx-ie-root),
+        [data-testid="node-widget"]:has(.jvx-ie-root) > :has(.jvx-ie-root),
+        [data-testid="node-widget"]:has(.jvx-ie-root) > :has(.jvx-ie-root) > :has(.jvx-ie-root),
+        [data-testid="node-widget"]:has(.jvx-ie-root) .dom-widget:has(.jvx-ie-root),
+        [data-testid="node-widget"]:has(.jvx-ie-root) div:has(> .jvx-ie-root) {
             flex: 1 1 0% !important;
             align-self: stretch !important;
             align-items: stretch !important;
@@ -701,25 +727,33 @@ function ensureStyles() {
             width: 100% !important;
             min-width: 0px !important;
             max-width: 100% !important;
+            margin: 0px !important;
+            padding: 0px !important;
+            gap: 0px !important;
+            row-gap: 0px !important;
             grid-template-rows: minmax(0px, 1fr) !important;
             display: flex !important;
             flex-direction: column !important;
         }
-        .lg-node-widget .jvx-ie-root {
+        .lg-node-widget .jvx-ie-root,
+        [data-testid="node-widget"] .jvx-ie-root {
             height: 100% !important;
             max-height: 100% !important;
             min-height: 0px !important;
             width: 100% !important;
             box-sizing: border-box !important;
         }
-        .lg-node-widgets:has(.jvx-ie-root) > *:not(:has(.jvx-ie-root)) {
+        .lg-node-widgets:has(.jvx-ie-root) > *:not(:has(.jvx-ie-root)),
+        [data-testid="node-widgets"]:has(.jvx-ie-root) > *:not(:has(.jvx-ie-root)) {
             display: none !important;
         }
         /* Suppress ComfyUI Nodes 2.0 native live/image preview below the studio widget */
-        .lg-node-widgets:has(.jvx-ie-root) ~ *:not([class*="resize"]):not([class*="handle"]):not([data-testid*="resize"]) {
+        .lg-node-widgets:has(.jvx-ie-root) ~ *:not([class*="resize"]):not([class*="handle"]):not([data-testid*="resize"]),
+        [data-testid="node-widgets"]:has(.jvx-ie-root) ~ *:not([class*="resize"]):not([class*="handle"]):not([data-testid*="resize"]) {
             display: none !important;
         }
-        .lg-node-widget:has(.jvx-ie-root) ~ .lg-node-widget {
+        .lg-node-widget:has(.jvx-ie-root) ~ .lg-node-widget,
+        [data-testid="node-widget"]:has(.jvx-ie-root) ~ [data-testid="node-widget"] {
             display: none !important;
         }
 
@@ -741,10 +775,20 @@ function ensureStyles() {
             opacity: 0 !important;
             pointer-events: none !important;
         }
+        .jvx-ie-io-collapsed-card {
+            row-gap: 0px !important;
+            gap: 0px !important;
+        }
         .jvx-ie-io-collapsed-body {
-            row-gap: 0 !important;
-            gap: 0 !important;
-            padding-top: 0 !important;
+            row-gap: 0px !important;
+            gap: 0px !important;
+            padding-top: 0px !important;
+            margin-top: 0px !important;
+        }
+        .jvx-ie-io-collapsed-body > *:not(:first-child),
+        .jvx-ie-io-collapsed + * {
+            margin-top: 0px !important;
+            padding-top: 0px !important;
         }
 
         /* Editor Root & Layout */
@@ -1821,7 +1865,16 @@ function isForbiddenCollapseTarget(el, card, rootEl, node) {
     if (_looksLikeHeader(el, card, node)) return true;
 
     const testId = String(el.getAttribute?.("data-testid") || "").toLowerCase();
-    if (testId && !testId.includes("slot")) return true;
+    if (
+        testId &&
+        (testId.includes("header") ||
+            testId.includes("title") ||
+            testId.includes("widget") ||
+            testId.includes("resize") ||
+            testId.includes("handle"))
+    ) {
+        return true;
+    }
 
     const cls = String(el.className || "").toLowerCase();
     if (
@@ -1935,10 +1988,12 @@ function applyIoCollapseDOM(entry) {
     if (!card) return;
 
     if (!collapsed) {
+        card.classList.remove("jvx-ie-io-collapsed-card");
         card.querySelectorAll(".jvx-ie-io-collapsed").forEach((el) => el.classList.remove("jvx-ie-io-collapsed"));
         card.querySelectorAll(".jvx-ie-io-collapsed-body").forEach((el) => el.classList.remove("jvx-ie-io-collapsed-body"));
         return;
     }
+    card.classList.add("jvx-ie-io-collapsed-card");
 
     // Safety un-collapse if any forbidden element ever got tagged
     card.querySelectorAll(".jvx-ie-io-collapsed").forEach((el) => {
@@ -2260,7 +2315,7 @@ function attachImageEditorUI(node) {
     let viewMode = "edit"; // edit | compare
     let selectedLayerId = state.layers.length ? state.layers[state.layers.length - 1].id : null;
     let selectedBBoxId = null;
-    let brushColor = "#ef4444";
+    let brushColor = "#ffffff";
     let brushSize = 24;
     let brushOpacity = 1.0;
     let compareSplit = 0.5;
@@ -2588,7 +2643,7 @@ function attachImageEditorUI(node) {
     }
 
     function imageUrl(relPath, ev = 0) {
-        return `/jvx_image_editor/image?path=${encodeURIComponent(relPath)}&ev=${encodeURIComponent(Number(ev || 0).toFixed(2))}`;
+        return apiUrl(`/jvx_image_editor/image?path=${encodeURIComponent(relPath)}&ev=${encodeURIComponent(Number(ev || 0).toFixed(2))}`);
     }
 
     function getLoadedImage(layer) {
@@ -2686,7 +2741,7 @@ function attachImageEditorUI(node) {
         const fd = new FormData();
         fd.append("layer_id", layer.id);
         fd.append("file", blob, `${layer.id}.png`);
-        const resp = await fetch("/jvx_image_editor/save_paint", { method: "POST", body: fd });
+        const resp = await fetchComfyApi("/jvx_image_editor/save_paint", { method: "POST", body: fd });
         const data = await resp.json();
         if (data.ok) {
             layer.path = data.rel_path;
@@ -2713,7 +2768,7 @@ function attachImageEditorUI(node) {
         }
         try {
             statusEl.textContent = "Translating prompt to English...";
-            const resp = await fetch("/jvx_image_editor/translate", {
+            const resp = await fetchComfyApi("/jvx_image_editor/translate", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ text: src }),
@@ -2755,7 +2810,7 @@ function attachImageEditorUI(node) {
         if (st) return;
         loadedBrowserFonts.set(fontName, "loading");
         const safeId = cssSafeFontId(fontName);
-        const url = `/jvx_image_editor/font_file?name=${encodeURIComponent(fontName)}`;
+        const url = apiUrl(`/jvx_image_editor/font_file?name=${encodeURIComponent(fontName)}`);
         const face = new FontFace(safeId, `url("${url}")`);
         face.load()
             .then((loaded) => {
@@ -2882,7 +2937,7 @@ function attachImageEditorUI(node) {
         targetCtx.restore();
     }
 
-    fetch("/jvx_image_editor/font_list")
+    fetchComfyApi("/jvx_image_editor/font_list")
         .then((r) => r.json())
         .then((data) => {
             if (data && Array.isArray(data.fonts)) {
@@ -3657,7 +3712,7 @@ function attachImageEditorUI(node) {
         if (!res || !fname) return;
         try {
             statusEl.textContent = "Promoting result to layer...";
-            const resp = await fetch("/jvx_image_editor/promote_temp", {
+            const resp = await fetchComfyApi("/jvx_image_editor/promote_temp", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -4652,7 +4707,7 @@ function attachImageEditorUI(node) {
             statusEl.textContent = `Attaching ref ${file.name}...`;
             const fd = new FormData();
             fd.append("file", file, file.name);
-            const resp = await fetch("/jvx_image_editor/upload_image", { method: "POST", body: fd });
+            const resp = await fetchComfyApi("/jvx_image_editor/upload_image", { method: "POST", body: fd });
             const data = await resp.json();
             if (!data.ok) {
                 statusEl.textContent = `Error: ${data.error || "Upload failed"}`;
@@ -4697,7 +4752,7 @@ function attachImageEditorUI(node) {
             statusEl.textContent = `Loading BG ${file.name}...`;
             const fd = new FormData();
             fd.append("file", file, file.name);
-            const resp = await fetch("/jvx_image_editor/upload_image", { method: "POST", body: fd });
+            const resp = await fetchComfyApi("/jvx_image_editor/upload_image", { method: "POST", body: fd });
             const data = await resp.json();
             if (!data.ok) {
                 statusEl.textContent = `Error: ${data.error || "Upload failed"}`;
@@ -4752,7 +4807,7 @@ function attachImageEditorUI(node) {
                 statusEl.textContent = `Loading ${file.name}...`;
                 const fd = new FormData();
                 fd.append("file", file, file.name);
-                const resp = await fetch("/jvx_image_editor/upload_image", { method: "POST", body: fd });
+                const resp = await fetchComfyApi("/jvx_image_editor/upload_image", { method: "POST", body: fd });
                 const data = await resp.json();
                 if (!data.ok) {
                     statusEl.textContent = `Error: ${data.error || "Upload failed"}`;
@@ -4839,6 +4894,7 @@ function attachImageEditorUI(node) {
             rotation: 0,
             opacity: 1.0,
             blendMode: "normal",
+            sketchMode: "refine",
             visible: true,
         };
         state.layers.push(layer);
@@ -7641,6 +7697,39 @@ function attachImageEditorUI(node) {
         brRow.append(cPick, szField);
         brSec.append(brRow);
 
+        const activePaintLayer =
+            state.layers.find((l) => l.id === selectedLayerId && l.type === "paint") ||
+            [...state.layers].reverse().find((l) => l.type === "paint") ||
+            null;
+        const pmRow = document.createElement("div");
+        pmRow.className = "jvx-ie-field";
+        const pmLb = document.createElement("label");
+        pmLb.textContent = "Paint Mode";
+        const pmSel = document.createElement("select");
+        pmSel.className = "jvx-ie-select";
+        for (const [mv, ml] of [
+            ["refine", "✨ Sketch to Refine (AI)"],
+            ["direct_paint", "🖌 Direct Paint (As-Is)"],
+        ]) {
+            const opt = document.createElement("option");
+            opt.value = mv;
+            opt.textContent = ml;
+            pmSel.append(opt);
+        }
+        const curSm = activePaintLayer ? String(activePaintLayer.sketchMode || "refine") : "refine";
+        pmSel.value = curSm === "direct_paint" ? "direct_paint" : "refine";
+        pmSel.disabled = !activePaintLayer;
+        pmSel.title = "Sketch to Refine: AI refines rough hand-drawn strokes into a finished image. Direct Paint: keeps brush strokes as-is.";
+        pmSel.addEventListener("change", () => {
+            if (!activePaintLayer) return;
+            pushUndo();
+            activePaintLayer.sketchMode = pmSel.value;
+            persistState();
+            renderSidebar();
+        });
+        pmRow.append(pmLb, pmSel);
+        brSec.append(pmRow);
+
         const bClearPaint = document.createElement("button");
         bClearPaint.className = "jvx-ie-btn danger";
         bClearPaint.textContent = "Clear Active Paint Layer";
@@ -8420,7 +8509,7 @@ function attachImageEditorUI(node) {
                 if (!fname) return;
                 bBake.disabled = true;
                 try {
-                    const resp = await fetch("/jvx_image_editor/apply_color", {
+                    const resp = await fetchComfyApi("/jvx_image_editor/apply_color", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ filename: fname, color: oc }),
@@ -9017,7 +9106,7 @@ function attachImageEditorUI(node) {
 
 
     // Fetch backend environment info (samplers / schedulers / rawpy)
-    fetch("/jvx_image_editor/env_info")
+    fetchComfyApi("/jvx_image_editor/env_info")
         .then((r) => r.json())
         .then((info) => {
             if (info && Array.isArray(info.samplers)) {

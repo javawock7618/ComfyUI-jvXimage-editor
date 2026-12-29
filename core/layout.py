@@ -1,3 +1,5 @@
+import hashlib
+import inspect
 import json
 import math
 import re
@@ -679,6 +681,32 @@ def extract_remove_target(text: str) -> str:
     return s
 
 
+_FOOTWEAR_REMOVE_RE = re.compile(
+    r"(?:\b(?:high\s*heels?|heels?|shoes?|boots?|pumps?|stilettos?|sneakers?|sandals?|loafers?|slippers?|footwear|oxfords?|clogs?|flats?)\b"
+    r"|靴|ハイヒール|ヒール|パンプス|ブーツ|スニーカー|サンダル|革靴|ローファー|スリッパ|履物)",
+    re.IGNORECASE,
+)
+
+_WEARABLE_REMOVE_RE = re.compile(
+    r"(?:\b(?:high\s*heels?|heels?|shoes?|boots?|pumps?|stilettos?|sneakers?|sandals?|loafers?|slippers?|footwear|oxfords?|clogs?|flats?|"
+    r"glasses|sunglasses|eyewear|spectacles|hat|cap|beanie|helmet|hood|lanyard|id\s*badge|badge|name\s*tag|necklace|choker|"
+    r"earrings?|bracelet|watch|wrist\s*watch|necktie|bow\s*tie|tie|scarf|belt|handbag|purse|backpack|bag|strap|gloves?|face\s*mask|mask|"
+    r"headband|hairpin|hair\s*clip|ribbon|coat|jacket|blazer|cardigan|vest|socks?|stockings?)\b"
+    r"|靴|ハイヒール|ヒール|パンプス|ブーツ|スニーカー|サンダル|革靴|ローファー|スリッパ|履物|"
+    r"眼鏡|メガネ|サングラス|帽子|キャップ|ヘルメット|ネックストラップ|ストラップ|名札|社員証|IDカード|"
+    r"ネックレス|イヤリング|ピアス|腕時計|時計|ネクタイ|マフラー|ベルト|バッグ|鞄|手袋|マスク|ジャケット|コート|靴下)",
+    re.IGNORECASE,
+)
+
+
+def is_footwear_remove_target(text: str) -> bool:
+    return bool(text and _FOOTWEAR_REMOVE_RE.search(str(text)))
+
+
+def is_wearable_remove_target(text: str) -> bool:
+    return bool(text and _WEARABLE_REMOVE_RE.search(str(text)))
+
+
 def extract_replace_pair(text: str):
     """Extract (old_target, new_target) from expressions like 'A->B', 'replace A with B', 'AをBに変更'."""
     s = text.strip()
@@ -1037,6 +1065,8 @@ def assemble_flux3_json_bbox_prompt(
     translate_to_en: bool = False,
     is_t2i: bool = False,
     turnaround_info: dict = None,
+    sketch_mode: str = "",
+    sketch_info: dict = None,
 ) -> str:
     """Build native FLUX 3 Image Klein layout prompt via ComfyUI's built-in `Flux3LayoutPrompt`
     (with exact official `<obj_N>` caption + 0-1000 `[ymin, xmin, ymax, xmax]` table fallback)."""
@@ -1141,6 +1171,29 @@ def assemble_flux3_json_bbox_prompt(
                     )
 
     if not raw_elements:
+        if (not is_t2i) and sketch_mode == "full_sketch":
+            sk = sketch_info if isinstance(sketch_info, dict) else {}
+            sp_lock = str(sk.get("spatial_lock") or "").strip()
+            sp_clause = f" {sp_lock}" if sp_lock else ""
+            sk_kind = "pencil line sketch on white paper" if sk.get("is_monochrome_lineart", True) else "rough color sketch"
+            subj_clause = f" as {base_text}" if base_text else ""
+            return (
+                f"Convert the {sk_kind} in image 1 into a clean, fully rendered finished image{subj_clause}, "
+                f"matching the exact drawn position, proportions, head/feature placement, and framing of image 1.{sp_clause} "
+                f"COMPLETELY ERASE and remove every visible pencil/marker line, gray or black stroke, outline, and doodle mark "
+                f"across both the subject and the entire background (including loose outer hair or border strokes) so ZERO drawn lines or lineart overlay remain anywhere, "
+                f"extending one continuous, cohesive natural background environment and bokeh seamlessly across the ENTIRE frame from left edge to right edge (including all undrawn white areas) with ZERO blank white margins, split-screen panels, or vertical borders."
+            )
+        if (not is_t2i) and sketch_mode == "local_sketch":
+            sk = sketch_info if isinstance(sketch_info, dict) else {}
+            sp_lock = str(sk.get("spatial_lock") or "").strip()
+            sp_clause = f" {sp_lock}" if sp_lock else ""
+            subj_clause = f" matching '{base_text}'" if base_text else " depicting what is sketched"
+            return (
+                f"In image 1, faithfully trace and convert the hand-drawn painted strokes into realistic, fully rendered elements{subj_clause} "
+                f"at their exact drawn position and scale.{sp_clause} Seamlessly integrate them with the surrounding scene's lighting, shadows, perspective, and texture "
+                f"so no raw brush strokes remain, while keeping all unpainted areas of image 1 completely unchanged."
+            )
         if (not is_t2i) and base_text and ("image 1" not in base_text.lower()):
             base_clean = base_text.rstrip(". ")
             return (
@@ -1258,6 +1311,8 @@ def assemble_prompt(
     use_json_bbox: bool = False,
     turnaround_info: dict = None,
     concise_tryon: bool = False,
+    sketch_mode: str = "",
+    sketch_info: dict = None,
 ) -> str:
     bbox_ref_tags = bbox_ref_tags or {}
 
@@ -1271,6 +1326,8 @@ def assemble_prompt(
             translate_to_en=translate_to_en,
             is_t2i=is_t2i,
             turnaround_info=turnaround_info,
+            sketch_mode=sketch_mode,
+            sketch_info=sketch_info,
         )
 
     if is_t2i:
@@ -1418,7 +1475,32 @@ def assemble_prompt(
                 f"- Region #{idx + 1} ({side_hint}, area x:{x1}%-{x2}%, y:{y1}%-{y2}%, exact size {w_pct}%W x {h_pct}%H): {bp}"
             )
 
-    if has_global_edit:
+    if sketch_mode == "full_sketch":
+        sk = sketch_info if isinstance(sketch_info, dict) else {}
+        sp_lock = str(sk.get("spatial_lock") or "").strip()
+        sp_clause = f" {sp_lock}" if sp_lock else ""
+        sk_kind = "pencil line sketch on white paper" if sk.get("is_monochrome_lineart", True) else "rough color sketch"
+        subj_clause = f" as {global_edit_text}" if has_global_edit else ""
+        parts.insert(
+            0,
+            f"Convert the {sk_kind} in {primary_tag} into a clean, fully rendered finished image{subj_clause}, "
+            f"matching the exact drawn position, proportions, head/feature placement, and framing of {primary_tag}.{sp_clause} "
+            f"COMPLETELY ERASE and remove every visible pencil/marker line, gray or black stroke, outline, and doodle mark "
+            f"across both the subject and the entire background (including loose outer hair or border strokes) so ZERO drawn lines or lineart overlay remain anywhere, "
+            f"extending one continuous, cohesive natural background environment and bokeh seamlessly across the ENTIRE frame from left edge to right edge (including all undrawn white areas) with ZERO blank white margins, split-screen panels, or vertical borders.",
+        )
+    elif sketch_mode == "local_sketch":
+        sk = sketch_info if isinstance(sketch_info, dict) else {}
+        sp_lock = str(sk.get("spatial_lock") or "").strip()
+        sp_clause = f" {sp_lock}" if sp_lock else ""
+        subj_clause = f" matching '{global_edit_text}'" if has_global_edit else " depicting what is sketched"
+        parts.insert(
+            0,
+            f"In {primary_tag}, faithfully trace and convert the hand-drawn painted strokes into realistic, fully rendered elements{subj_clause} "
+            f"at their exact drawn position and scale.{sp_clause} Seamlessly integrate them with the surrounding scene's lighting, shadows, perspective, and texture "
+            f"so no raw brush strokes remain, while keeping all unpainted areas of {primary_tag} completely unchanged.",
+        )
+    elif has_global_edit:
         if bbox_lines or text_lines:
             parts.insert(
                 0,
@@ -1609,11 +1691,19 @@ def partition_t2i_bboxes(
     return scene_text, fg_items
 
 
-def compute_cluster_crop_rect(cluster: dict, cw: int, ch: int, is_remove: bool = False):
+def compute_cluster_crop_rect(
+    cluster: dict,
+    cw: int,
+    ch: int,
+    is_remove: bool = False,
+    expand_top_full: bool = False,
+):
     """Compute a calibrated crop window around the BBox.
     - Add/Replace (is_remove=False): tight proportional padding (~87% vertical fill) so models fit the box scale.
     - Remove (is_remove=True): generous surrounding background context (~35-48% vertical fill) so models have
-      ample empty street/wall/sky context to reconstruct the erased region cleanly."""
+      ample empty street/wall/sky context to reconstruct the erased region cleanly.
+    - expand_top_full=True (e.g. footwear Remove): extends cy1=0 so the model sees full upper bodies/heads/backs
+      above the legs and preserves front/side/rear foot orientation accurately."""
     bx1 = max(0, min(cw - 2, int(round(cluster["ux1"] * cw))))
     by1 = max(0, min(ch - 2, int(round(cluster["uy1"] * ch))))
     bx2 = max(bx1 + 2, min(cw, int(round(cluster["ux2"] * cw))))
@@ -1643,6 +1733,8 @@ def compute_cluster_crop_rect(cluster: dict, cw: int, ch: int, is_remove: bool =
             cy1 = max(0, cy1 - extra // 2)
             cy2 = min(ch, cy1 + min_rem_h)
             cy1 = max(0, cy2 - min_rem_h)
+        if expand_top_full:
+            cy1 = 0
     else:
         # Tightly calibrated proportional padding (~6% headroom, ~9% ground/shadow room -> ~87% box height fill)
         # Compensates for diffusion models' natural ~85% framing margin so the subject fills 96-100% of the drawn BBox.
@@ -1751,8 +1843,9 @@ def preclear_remove_crop_rgb(
     ry1, ry2 = int(ys_roi.min()), int(ys_roi.max()) + 1
     rx1, rx2 = int(xs_roi.min()), int(xs_roi.max()) + 1
 
-    # 1D horizontal boundary chord field H
+    # 1D horizontal boundary chord field H (track two-sided valid spans)
     h_chord = img_f.copy()
+    h_both = np.zeros((crop_h, crop_w), dtype=bool)
     for y in range(ry1, ry2):
         row_m = roi[y]
         if not np.any(row_m):
@@ -1769,6 +1862,7 @@ def preclear_remove_crop_rgb(
                 c_r = img_f[y, e]
                 t = np.linspace(1.0 / (span + 1), float(span) / (span + 1), span, dtype=np.float32)[:, None]
                 h_chord[y, s:e] = (1.0 - t) * c_l + t * c_r
+                h_both[y, s:e] = True
             elif has_l:
                 h_chord[y, s:e] = img_f[y, s - 1]
             elif has_r:
@@ -1776,8 +1870,9 @@ def preclear_remove_crop_rgb(
             else:
                 h_chord[y, s:e] = ring_med
 
-    # 1D vertical boundary chord field V
+    # 1D vertical boundary chord field V (track two-sided valid spans)
     v_chord = img_f.copy()
+    v_both = np.zeros((crop_h, crop_w), dtype=bool)
     for x in range(rx1, rx2):
         col_m = roi[:, x]
         if not np.any(col_m):
@@ -1794,6 +1889,7 @@ def preclear_remove_crop_rgb(
                 c_b = img_f[e, x]
                 t = np.linspace(1.0 / (span + 1), float(span) / (span + 1), span, dtype=np.float32)[:, None]
                 v_chord[s:e, x] = (1.0 - t) * c_t + t * c_b
+                v_both[s:e, x] = True
             elif has_t:
                 v_chord[s:e, x] = img_f[s - 1, x]
             elif has_b:
@@ -1801,9 +1897,29 @@ def preclear_remove_crop_rgb(
             else:
                 v_chord[s:e, x] = ring_med
 
-    # Initial chord blend wx*H + wy*V inside ROI + 24 anisotropic Laplace iterations
+    # Initial chord blend: use wx*H + wy*V when both axes are two-sided; when one axis touches an open
+    # image border, prefer the closed two-sided axis so foreground crossing the opposite edge is never extruded.
     u = img_f.copy()
-    u[roi] = wx * h_chord[roi] + wy * v_chord[roi]
+    both_2 = roi & h_both & v_both
+    only_h = roi & h_both & (~v_both)
+    only_v = roi & (~h_both) & v_both
+    neither = roi & (~h_both) & (~v_both)
+    u[both_2] = wx * h_chord[both_2] + wy * v_chord[both_2]
+    u[only_h] = h_chord[only_h]
+    u[only_v] = v_chord[only_v]
+    if np.any(neither):
+        u[neither] = 0.5 * (wx * h_chord[neither] + wy * v_chord[neither]) + 0.5 * ring_med
+
+    # Cap conductivity along an open-border axis during Laplace relaxation to prevent dragging edge foreground
+    touches_tb = bool(np.any(roi[0, :]) or np.any(roi[-1, :]))
+    touches_lr = bool(np.any(roi[:, 0]) or np.any(roi[:, -1]))
+    wx_lap, wy_lap = wx, wy
+    if touches_tb and not touches_lr:
+        wy_lap = min(wy, 0.25)
+        wx_lap = 1.0 - wy_lap
+    elif touches_lr and not touches_tb:
+        wx_lap = min(wx, 0.25)
+        wy_lap = 1.0 - wx_lap
 
     sy1 = max(0, ry1 - 1)
     sy2 = min(crop_h, ry2 + 1)
@@ -1812,8 +1928,8 @@ def preclear_remove_crop_rgb(
     sub_u = u[sy1:sy2, sx1:sx2].copy()
     sub_orig = img_f[sy1:sy2, sx1:sx2]
     sub_roi = roi[sy1:sy2, sx1:sx2]
-    half_wx = 0.5 * wx
-    half_wy = 0.5 * wy
+    half_wx = 0.5 * wx_lap
+    half_wy = 0.5 * wy_lap
 
     for _ in range(24):
         up = np.vstack((sub_u[0:1, :], sub_u[:-1, :]))
@@ -1846,6 +1962,365 @@ def preclear_remove_crop_rgb(
     u[sy1:sy2, sx1:sx2] = sub_filled * m_soft + sub_orig * (1.0 - m_soft)
 
     return np.clip(np.round(u), 0, 255).astype(np.uint8)
+
+
+
+# ---------------------------------------------------------------------------
+# Blank-Remove Auto-Target Detection (Connected VLM CLIP + OpenCV Fallback)
+# ---------------------------------------------------------------------------
+_REMOVE_TARGET_VL_CACHE = {}
+_REMOVE_VL_THINK_CACHE = {}
+
+
+def _inspect_clip_bound_tokens(tokens) -> tuple:
+    """Verify whether ComfyUI CLIP tokenize actually bound vision embeddings/patches."""
+    if not isinstance(tokens, dict):
+        return 0, False
+    has_embed = ("images" in tokens or "pixel_values" in tokens)
+    total_len = 0
+    for _k, v in tokens.items():
+        if isinstance(v, (list, tuple)):
+            for seq in v:
+                if isinstance(seq, (list, tuple)):
+                    total_len += len(seq)
+                    for item in seq:
+                        tok_val = item[0] if isinstance(item, (list, tuple)) and len(item) > 0 else item
+                        if not isinstance(tok_val, (int, float)):
+                            has_embed = True
+                elif not isinstance(seq, (int, float)):
+                    has_embed = True
+        elif isinstance(v, dict):
+            has_embed = True
+    return total_len, has_embed
+
+
+def _clip_supports_think_tag(clip) -> bool:
+    cid = id(getattr(clip, "tokenizer", clip))
+    if cid in _REMOVE_VL_THINK_CACHE:
+        return _REMOVE_VL_THINK_CACHE[cid]
+    supported = False
+    try:
+        t_th = clip.tokenize("<think>", llama_template="{}")
+        n_tok, _ = _inspect_clip_bound_tokens(t_th)
+        supported = (1 <= n_tok <= 2)
+    except Exception:
+        supported = False
+    _REMOVE_VL_THINK_CACHE[cid] = supported
+    return supported
+
+
+def _prepare_vl_probe_tensor(rgb_u8: np.ndarray, max_area_side: int = 448):
+    """Resize RGB uint8 to ~448x448 on a 28px grid as [1, H, W, 3] float32 in [0, 1]."""
+    import torch
+
+    h, w = rgb_u8.shape[:2]
+    scale = math.sqrt(float(max_area_side * max_area_side) / float(max(1, h * w)))
+    nh = max(28, int(round((h * scale) / 28.0)) * 28)
+    nw = max(28, int(round((w * scale) / 28.0)) * 28)
+    interp = cv2.INTER_AREA if (nh < h or nw < w) else cv2.INTER_LINEAR
+    resized = cv2.resize(rgb_u8, (nw, nh), interpolation=interp)
+    arr = resized.astype(np.float32) * (1.0 / 255.0)
+    return torch.from_numpy(arr).unsqueeze(0).contiguous()
+
+
+def _clean_vlm_short_reply(raw: str) -> str:
+    s = str(raw or "")
+    if "<|im_start|>assistant" in s:
+        s = s.split("<|im_start|>assistant")[-1]
+    s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL | re.IGNORECASE)
+    if "<think>" in s.lower():
+        idx = s.lower().find("<think>")
+        s = s[:idx].strip() or s[idx + 7 :].strip()
+    s = s.replace("</think>", "")
+    for tok in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|vision_start|>", "<|vision_end|>", "<|image_pad|>"):
+        s = s.replace(tok, "")
+    return s.strip()
+
+
+def _parse_vlm_remove_reply(text: str) -> tuple:
+    """Parse 'TARGET: <noun phrase> | KIND: <worn|standalone>' from short VLM output."""
+    cleaned = _clean_vlm_short_reply(text)
+    if not cleaned:
+        return "", ""
+
+    target = ""
+    kind = ""
+    m_t = re.search(r"TARGET\s*:\s*([^|\r\n]+)", cleaned, flags=re.IGNORECASE)
+    if m_t:
+        target = m_t.group(1).strip().strip("`'\".,;:")
+    m_k = re.search(r"KIND\s*:\s*(worn|standalone)", cleaned, flags=re.IGNORECASE)
+    if m_k:
+        kind = m_k.group(1).strip().lower()
+
+    if not target:
+        first_line = cleaned.splitlines()[0].strip()
+        first_line = re.sub(r"^(?:Assistant|Output|Answer|Object)\s*:\s*", "", first_line, flags=re.IGNORECASE).strip()
+        if "|" in first_line:
+            first_line = first_line.split("|", 1)[0].strip()
+        target = first_line.strip("`'\".,;:")
+
+    target = re.sub(r"^(?:the|a|an|some|pair of)\s+", "", target, flags=re.IGNORECASE).strip()
+    # Reject meta/empty/long rambling replies
+    if not target or len(target) > 48 or len(target.split()) > 6:
+        return "", ""
+    low_t = target.lower()
+    if low_t in ("none", "nothing", "empty", "background", "red box", "red rectangle", "unknown", "n/a"):
+        return "", ""
+    if kind not in ("worn", "standalone"):
+        kind = "worn" if is_wearable_remove_target(target) else "standalone"
+    elif is_wearable_remove_target(target) or is_footwear_remove_target(target):
+        kind = "worn"
+    return target, kind
+
+
+def _vlm_detect_remove_target(clip, marked_rgb_u8: np.ndarray, seed: int = 42) -> tuple:
+    """Query the already-connected VLM CLIP (Qwen-VL / Qwen3-VL) with a ~15-token greedy decode
+    to identify the object inside the red Remove box and whether it is worn on a body or standalone.
+    Returns (target_str, kind_str) or ("", "") if unsupported/unavailable."""
+    if clip is None or not hasattr(clip, "tokenize") or not hasattr(clip, "generate") or not hasattr(clip, "decode"):
+        return "", ""
+
+    sys_msg = "You are a concise computer-vision object labeler. Follow the exact output format."
+    user_q = (
+        "Look at the red rectangle in Picture 1. Identify the main object(s) inside the red rectangle to be removed. "
+        "Reply in EXACTLY one line:\n"
+        "TARGET: <1-4 English words> | KIND: <worn or standalone>\n"
+        "Use KIND: worn if it is worn/carried on a person's body (shoes, high heels, glasses, hat, lanyard, badge, bag, watch, coat) "
+        "where the person's body/feet/face underneath should stay intact. "
+        "Use KIND: standalone if it is an independent object/person/animal/text/mark to erase completely into background."
+    )
+    asst_prefix = (
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        if _clip_supports_think_tag(clip)
+        else "<|im_start|>assistant\n"
+    )
+    chat_tmpl = (
+        f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
+        f"<|im_start|>user\n{{}}<|im_end|>\n"
+        f"{asst_prefix}"
+    )
+
+    try:
+        vl_img_4d = _prepare_vl_probe_tensor(marked_rgb_u8, max_area_side=448)
+    except Exception:
+        return "", ""
+
+    base_len, base_embed = 0, False
+    try:
+        tok_base = clip.tokenize(user_q, llama_template=chat_tmpl)
+        base_len, base_embed = _inspect_clip_bound_tokens(tok_base)
+    except Exception:
+        pass
+
+    tokens = None
+    candidates = [
+        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d]),
+        (f"<|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d]),
+        (f"<image1>\n{user_q}", [vl_img_4d]),
+        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d.movedim(-1, 1)]),
+        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d[0]]),
+    ]
+    for cand_prompt, cand_imgs in candidates:
+        try:
+            cand_tok = clip.tokenize(cand_prompt, images=cand_imgs, llama_template=chat_tmpl)
+            c_len, c_embed = _inspect_clip_bound_tokens(cand_tok)
+            if (c_embed and not base_embed) or (c_len >= base_len + 16):
+                tokens = cand_tok
+                break
+        except Exception:
+            continue
+
+    if tokens is None:
+        return "", ""
+
+    gen_kwargs = {
+        "do_sample": False,
+        "max_length": 48,
+        "temperature": 0.0,
+        "top_p": 0.9,
+        "seed": int(seed) & 0x7FFFFFFF,
+    }
+    try:
+        gen_sig = inspect.signature(clip.generate)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_sig.parameters.values())
+        if not has_var_kw:
+            gen_kwargs = {k: v for k, v in gen_kwargs.items() if k in gen_sig.parameters}
+        gen_ids = clip.generate(tokens, **gen_kwargs)
+    except Exception:
+        try:
+            gen_ids = clip.generate(tokens, do_sample=False, max_length=48)
+        except Exception:
+            return "", ""
+
+    try:
+        dec_sig = inspect.signature(clip.decode)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in dec_sig.parameters.values())
+        if has_var_kw or "skip_special_tokens" in dec_sig.parameters:
+            decoded = clip.decode(gen_ids, skip_special_tokens=True)
+        else:
+            decoded = clip.decode(gen_ids)
+    except Exception:
+        return "", ""
+
+    return _parse_vlm_remove_reply(decoded)
+
+
+def _opencv_detect_boundary_crossing_fg(
+    crop_rgb_u8: np.ndarray,
+    cluster_items: list,
+    cx1: int,
+    cy1: int,
+    cw: int,
+    ch: int,
+) -> bool:
+    """Fast (~5ms) OpenCV fallback when VLM is unavailable: checks whether a distinct foreground
+    structure (e.g. legs/ankles/neck/torso against a cleaner background) crosses continuously from
+    outside the BBox into the BBox across its top edge, meaning destructive full-box preclear
+    would amputate an attached body part."""
+    crop_h, crop_w = crop_rgb_u8.shape[:2]
+    if crop_h < 24 or crop_w < 24 or not cluster_items:
+        return False
+
+    img_f = crop_rgb_u8.astype(np.float32)
+    # Estimate dominant outer background color from the crop's left/right/top outer border strips
+    m = max(3, min(12, min(crop_h, crop_w) // 16))
+    border_pix = np.concatenate(
+        [
+            img_f[:m, :, :].reshape(-1, 3),
+            img_f[:, :m, :].reshape(-1, 3),
+            img_f[:, crop_w - m :, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_med = np.median(border_pix, axis=0)
+    bg_mad = float(np.median(np.abs(border_pix - bg_med)))
+    fg_thr = max(24.0, bg_mad * 3.5 + 16.0)
+
+    for it in cluster_items:
+        bb = it["bb"]
+        x1 = max(0, min(crop_w - 2, int(round(float(bb.get("x", 0.0)) * cw)) - cx1))
+        y1 = max(0, min(crop_h - 2, int(round(float(bb.get("y", 0.0)) * ch)) - cy1))
+        x2 = max(x1 + 2, min(crop_w, int(round((float(bb.get("x", 0.0)) + float(bb.get("w", 0.0))) * cw)) - cx1))
+        y2 = max(y1 + 2, min(crop_h, int(round((float(bb.get("y", 0.0)) + float(bb.get("h", 0.0))) * ch)) - cy1))
+        if (x2 - x1) < 12 or (y2 - y1) < 12:
+            continue
+
+        # Check top-edge continuity (classic case: legs/neck/torso entering a shoe/collar/waist BBox)
+        if y1 >= 6 and (y2 - y1) >= 8:
+            strip_out = img_f[max(0, y1 - 5) : y1, x1:x2]
+            strip_in = img_f[y1 : min(crop_h, y1 + 5), x1:x2]
+            if strip_out.size > 0 and strip_in.size > 0:
+                col_out = np.mean(strip_out, axis=0)  # [W_box, 3]
+                col_in = np.mean(strip_in, axis=0)
+                fg_out = np.mean(np.abs(col_out - bg_med), axis=-1) > fg_thr
+                fg_in = np.mean(np.abs(col_in - bg_med), axis=-1) > fg_thr
+                similar_col = np.mean(np.abs(col_out - col_in), axis=-1) < max(36.0, fg_thr * 1.4)
+                crossing = fg_out & fg_in & similar_col
+                cross_ratio = float(np.mean(crossing))
+                # Distinct limbs/body entering from above (between 3% and 65% of box width, with clean bg elsewhere)
+                if 0.03 <= cross_ratio <= 0.65 and float(np.mean(~fg_out)) >= 0.30:
+                    return True
+    return False
+
+
+def detect_remove_target_auto(
+    clip,
+    full_rgb_u8: np.ndarray,
+    cluster: dict,
+    cw: int,
+    ch: int,
+    seed: int = 42,
+) -> dict:
+    """Automatically detect what is inside a blank-prompt Remove BBox using:
+    1) Connected VLM CLIP (15-token greedy classification -> TARGET + KIND: worn/standalone),
+    2) Fast OpenCV boundary-crossing fallback when VLM is unavailable.
+    Returns dict: {target, kind, source, is_footwear, is_wearable}."""
+    default_res = {
+        "target": "",
+        "kind": "standalone",
+        "source": "none",
+        "is_footwear": False,
+        "is_wearable": False,
+    }
+    if full_rgb_u8 is None or not cluster or not cluster.get("items"):
+        return default_res
+
+    # Build a context crop that includes upper body when BBox sits in the lower half
+    uy1 = float(cluster.get("uy1", 0.0))
+    probe_expand_top = uy1 >= 0.48
+    _, _, _, _, px1, py1, px2, py2 = compute_cluster_crop_rect(
+        cluster, cw, ch, is_remove=True, expand_top_full=probe_expand_top
+    )
+    probe_rgb = full_rgb_u8[py1:py2, px1:px2].copy()
+    ph, pw = probe_rgb.shape[:2]
+    if ph < 8 or pw < 8:
+        return default_res
+
+    # Cache lookup by thumbnail hash + box coords + clip identity
+    thumb = cv2.resize(probe_rgb, (32, 32), interpolation=cv2.INTER_AREA)
+    img_sig = hashlib.sha1(thumb.tobytes()).hexdigest()[:12]
+    box_sig = tuple(
+        (
+            round(float(it["bb"].get("x", 0.0)), 3),
+            round(float(it["bb"].get("y", 0.0)), 3),
+            round(float(it["bb"].get("w", 0.0)), 3),
+            round(float(it["bb"].get("h", 0.0)), 3),
+        )
+        for it in cluster["items"]
+    )
+    cache_key = (id(clip) if clip is not None else 0, img_sig, box_sig)
+    if cache_key in _REMOVE_TARGET_VL_CACHE:
+        return dict(_REMOVE_TARGET_VL_CACHE[cache_key])
+
+    # 1) Try connected VLM CLIP on a red-box annotated probe crop
+    marked = probe_rgb.copy()
+    lw = max(2, int(round(min(pw, ph) * 0.004)))
+    for it in cluster["items"]:
+        bb = it["bb"]
+        rx1 = max(0, min(pw - 2, int(round(float(bb.get("x", 0.0)) * cw)) - px1))
+        ry1 = max(0, min(ph - 2, int(round(float(bb.get("y", 0.0)) * ch)) - py1))
+        rx2 = max(rx1 + 2, min(pw - 1, int(round((float(bb.get("x", 0.0)) + float(bb.get("w", 0.0))) * cw)) - px1))
+        ry2 = max(ry1 + 2, min(ph - 1, int(round((float(bb.get("y", 0.0)) + float(bb.get("h", 0.0))) * ch)) - py1))
+        cv2.rectangle(marked, (rx1, ry1), (rx2, ry2), (239, 68, 68), lw)
+
+    target, kind = _vlm_detect_remove_target(clip, marked, seed=seed)
+    if target:
+        is_fw = is_footwear_remove_target(target)
+        is_wr = (kind == "worn") or is_wearable_remove_target(target) or is_fw
+        res = {
+            "target": target,
+            "kind": "worn" if is_wr else "standalone",
+            "source": "vlm",
+            "is_footwear": is_fw,
+            "is_wearable": is_wr,
+        }
+        if len(_REMOVE_TARGET_VL_CACHE) >= 32:
+            _REMOVE_TARGET_VL_CACHE.clear()
+        _REMOVE_TARGET_VL_CACHE[cache_key] = dict(res)
+        return res
+
+    # 2) OpenCV boundary-crossing fallback
+    crosses = _opencv_detect_boundary_crossing_fg(probe_rgb, cluster["items"], px1, py1, cw, ch)
+    if crosses:
+        res = {
+            "target": "",
+            "kind": "worn",
+            "source": "opencv_boundary",
+            "is_footwear": False,
+            "is_wearable": True,
+        }
+    else:
+        res = {
+            "target": "",
+            "kind": "standalone",
+            "source": "opencv_standalone",
+            "is_footwear": False,
+            "is_wearable": False,
+        }
+    if len(_REMOVE_TARGET_VL_CACHE) >= 32:
+        _REMOVE_TARGET_VL_CACHE.clear()
+    _REMOVE_TARGET_VL_CACHE[cache_key] = dict(res)
+    return res
 
 
 def compute_crop_work_dims(
@@ -2715,7 +3190,16 @@ def build_edit_cluster_prompt(
             rem_t = _maybe_tr(extract_remove_target(raw_p)) if raw_p else ""
             rem_t_clean = re.sub(r"^(?:the|a|an)\s+", "", rem_t.strip(), flags=re.IGNORECASE).strip() if rem_t else ""
             rel_cx = rx + rw * 0.5
-            pos_h = "on the left side of" if rel_cx < 0.42 else ("on the right side of" if rel_cx > 0.58 else "in the center of")
+            rel_cy = ry + rh * 0.5
+            is_wide_box = rw >= 0.45
+            if is_wide_box:
+                pos_h = (
+                    "across the lower area of"
+                    if rel_cy >= 0.62
+                    else ("across the upper area of" if rel_cy <= 0.38 else "across")
+                )
+            else:
+                pos_h = "on the left side of" if rel_cx < 0.42 else ("on the right side of" if rel_cx > 0.58 else "in the center of")
             if precleared_remove:
                 clauses.append(
                     f"Completely clean and seamlessly reconstruct the pre-cleared area {pos_h} {primary_tag} so it becomes "
@@ -2724,11 +3208,31 @@ def build_edit_cluster_prompt(
                     f"while keeping all surrounding areas unchanged."
                 )
             elif rem_t_clean:
-                clauses.append(
-                    f"Remove only the {rem_t_clean} {pos_h} {primary_tag} (along with its cast shadow or attached parts) "
-                    f"and seamlessly reconstruct the continuous natural underlying surface or background behind it "
-                    f"with matching texture and lighting, while keeping everything else in {primary_tag} completely unchanged."
-                )
+                if is_footwear_remove_target(raw_p) or is_footwear_remove_target(rem_t_clean):
+                    scope_lbl = f"every visible pair of {rem_t_clean}" if is_wide_box else f"the {rem_t_clean}"
+                    clauses.append(
+                        f"Remove only {scope_lbl} {pos_h} {primary_tag} so the person is wearing no shoes — "
+                        f"naturally show the person's feet (covered by the same tights/stockings/socks already worn on the legs, or natural bare feet if bare-legged) "
+                        f"standing cleanly in place, and seamlessly fill the clean background where the shoes and heels were. "
+                        f"Strictly match each foot's anatomical orientation to the body and head orientation visible above each pair of legs in {primary_tag}: "
+                        f"front-facing figures have toes pointing forward; side-profile figures have feet in matching side profile; "
+                        f"and back-view / rear-facing figures MUST show ONLY the back of the heels and ankles from behind (NEVER draw forward-facing toes on a rear-facing figure). "
+                        f"Keep the legs, upper body, head, outfit, pose, and everything else in {primary_tag} completely unchanged."
+                    )
+                elif is_wearable_remove_target(raw_p) or is_wearable_remove_target(rem_t_clean):
+                    scope_lbl = f"every visible {rem_t_clean}" if is_wide_box else f"the {rem_t_clean}"
+                    clauses.append(
+                        f"Remove only {scope_lbl} {pos_h} {primary_tag} and seamlessly reveal the natural underlying "
+                        f"skin, hair, clothing, and background that was covered by it with matching lighting and texture. "
+                        f"Keep the person's body, face, outfit, and everything else in {primary_tag} completely unchanged."
+                    )
+                else:
+                    scope_lbl = f"all visible {rem_t_clean}" if is_wide_box else f"the {rem_t_clean}"
+                    clauses.append(
+                        f"Remove only {scope_lbl} {pos_h} {primary_tag} (along with its cast shadow or attached parts) "
+                        f"and seamlessly reconstruct the continuous natural underlying surface or background behind it "
+                        f"with matching texture and lighting, while keeping everything else in {primary_tag} completely unchanged."
+                    )
             else:
                 clauses.append(
                     f"Completely erase and remove the prominent person, figure, animal, or foreground object {pos_h} {primary_tag} "

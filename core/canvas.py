@@ -642,6 +642,236 @@ def compute_text_layer_norm_bbox(layer: dict, cw: int, ch: int):
     )
 
 
+def single_paint_layer_mask(cw: int, ch: int, layer: dict, pad_px: int = 12) -> np.ndarray:
+    """Build a dilated float32 [H, W] mask covering non-transparent brush strokes of a paint layer."""
+    mask = np.zeros((ch, cw), dtype=np.float32)
+    rel_p = str(layer.get("path") or "").strip()
+    if not rel_p:
+        return mask
+    full_p = resolve_stored_path(rel_p)
+    if not full_p:
+        return mask
+    try:
+        src_pil = load_pil_rgba(full_p, 0.0)
+        placed = _place_transformed_layer_rgba(src_pil, layer, cw, ch, is_paint=True)
+        alpha = np.asarray(placed, dtype=np.uint8)[:, :, 3]
+        bin_m = (alpha > 12).astype(np.uint8) * 255
+        if int(bin_m.max()) == 0:
+            return mask
+        rad = max(2, int(pad_px))
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rad * 2 + 1, rad * 2 + 1))
+        dil = cv2.dilate(bin_m, k, iterations=1)
+        return (dil > 0).astype(np.float32)
+    except Exception:
+        return mask
+
+
+def _build_sketch_spatial_lock(x1_n: float, y1_n: float, x2_n: float, y2_n: float) -> str:
+    """Generate an explicit coordinate, scale/close-up, and continuous-background lock clause from drawn paint bounds."""
+    x1p = max(0, min(100, int(round(x1_n * 100.0))))
+    y1p = max(0, min(100, int(round(y1_n * 100.0))))
+    x2p = max(x1p + 1, min(100, int(round(x2_n * 100.0))))
+    y2p = max(y1p + 1, min(100, int(round(y2_n * 100.0))))
+    w_pct = max(1, x2p - x1p)
+    h_pct = max(1, y2p - y1p)
+    cx = (x1_n + x2_n) * 0.5
+    cy = (y1_n + y2_n) * 0.5
+
+    h_pos = "on the left side of the frame" if cx < 0.42 else ("on the right side of the frame" if cx > 0.58 else "horizontally centered")
+    v_pos = "in the upper portion" if cy < 0.40 else ("in the lower portion" if cy > 0.60 else "")
+    pos_phrase = f"{h_pos}, {v_pos}" if v_pos else h_pos
+
+    margins = []
+    if x1p >= 18:
+        margins.append(
+            f"extend continuous natural out-of-focus background across the undrawn left side (x:0%-{x1p}%) "
+            f"with NO blank white paper or vertical split"
+        )
+    if x2p <= 82:
+        margins.append(
+            f"extend continuous natural out-of-focus background across the undrawn right side (x:{x2p}%-100%) "
+            f"with NO blank white paper or vertical split"
+        )
+    if y1p >= 18:
+        margins.append(f"extend matching natural background across the undrawn top area (y:0%-{y1p}%)")
+    if y2p <= 82:
+        margins.append(f"extend matching natural background across the undrawn bottom area (y:{y2p}%-100%)")
+
+    margin_clause = ("; " + "; ".join(margins)) if margins else ""
+    is_edge_to_edge_closeup = (h_pct >= 78 and y1p <= 10 and y2p >= 90)
+    if is_edge_to_edge_closeup:
+        scale_clause = (
+            f" Preserve the exact tight close-up scale filling {h_pct}% of the frame height (y:{y1p}%-{y2p}%, width {w_pct}%), "
+            f"cropped at the top and bottom edges exactly as drawn — NEVER zoom out, pull the camera back, shrink the subject, "
+            f"add extra torso/shoulders not in the sketch, or recenter into the middle of the frame."
+        )
+    else:
+        scale_clause = (
+            f" Preserve the exact drawn scale ({w_pct}%W x {h_pct}%H) and camera distance — "
+            f"NEVER zoom out, shrink the subject, pull the camera back, or recenter."
+        )
+    return (
+        f"Strictly lock the drawn subject(s) to their exact sketched position and size "
+        f"(x:{x1p}%-{x2p}%, y:{y1p}%-{y2p}%, {pos_phrase}){margin_clause}.{scale_clause}"
+    )
+
+
+def detect_paint_sketch_info(state: dict, cw: int, ch: int, exclude_layer_ids=None) -> dict:
+    """Detect whether visible paint layer(s) contain hand-drawn sketch strokes to refine,
+    compute exact drawn bounds / spatial lock clause, and classify monochrome line-art vs color rough."""
+    bg_layer = state.get("bgLayer") or {}
+    has_bg = bool(str(bg_layer.get("path") or "").strip()) and bool(bg_layer.get("visible", True))
+    excl = set(exclude_layer_ids or ())
+    layers = state.get("layers") or []
+
+    has_image_layer = False
+    alpha_union = np.zeros((ch, cw), dtype=np.uint8)
+    rgb_accum = np.full((ch, cw, 3), 255, dtype=np.uint8)
+    has_sketch_paint = False
+
+    for l in layers:
+        if not l.get("visible", True):
+            continue
+        if l.get("id") in excl:
+            continue
+        ltype = str(l.get("type") or "image").lower()
+        rel_p = str(l.get("path") or "").strip()
+        if ltype == "image" and rel_p:
+            has_image_layer = True
+        elif ltype == "paint" and rel_p:
+            if str(l.get("sketchMode") or "refine").lower().strip() == "direct_paint":
+                continue
+            full_p = resolve_stored_path(rel_p)
+            if not full_p:
+                continue
+            try:
+                src_pil = load_pil_rgba(full_p, 0.0)
+                placed = _place_transformed_layer_rgba(src_pil, l, cw, ch, is_paint=True)
+                p_rgba = np.asarray(placed, dtype=np.uint8)
+                a = p_rgba[:, :, 3]
+                if int(a.max()) <= 12:
+                    continue
+                has_sketch_paint = True
+                op = max(0.0, min(1.0, float(l.get("opacity", 1.0))))
+                eff_a = np.clip(np.round(a.astype(np.float32) * op), 0, 255).astype(np.uint8)
+                alpha_union = np.maximum(alpha_union, eff_a)
+                rgb_accum = _blend_rgba_onto_rgb(rgb_accum, p_rgba, str(l.get("blendMode") or "normal"), op)
+            except Exception:
+                continue
+
+    has_base_image = has_bg or has_image_layer
+    if not has_sketch_paint:
+        return {
+            "mode": "",
+            "has_sketch_paint": False,
+            "has_base_image": has_base_image,
+            "paint_coverage": 0.0,
+            "bbox_norm": None,
+            "spatial_lock": "",
+            "is_monochrome_lineart": False,
+        }
+
+    drawn = alpha_union > 16
+    cov = float(drawn.mean())
+    ys, xs = np.where(drawn)
+    if ys.size > 0 and xs.size > 0:
+        x1_n = float(xs.min()) / float(max(1, cw))
+        y1_n = float(ys.min()) / float(max(1, ch))
+        x2_n = float(xs.max() + 1) / float(max(1, cw))
+        y2_n = float(ys.max() + 1) / float(max(1, ch))
+        bbox_norm = (x1_n, y1_n, x2_n, y2_n)
+        spatial_lock = _build_sketch_spatial_lock(x1_n, y1_n, x2_n, y2_n)
+    else:
+        bbox_norm = None
+        spatial_lock = ""
+
+    # Classify monochrome line art vs multi-color rough painting on drawn pixels
+    pix = rgb_accum[drawn].astype(np.float32)
+    if pix.shape[0] > 0:
+        sat = np.max(pix, axis=1) - np.min(pix, axis=1)
+        med_sat = float(np.median(sat))
+        rgb_std = float(np.mean(np.std(pix, axis=0)))
+        is_monochrome = (med_sat < 35.0 and rgb_std < 38.0) or (rgb_std < 18.0 and cov < 0.35)
+    else:
+        is_monochrome = True
+
+    mode = "full_sketch" if (not has_base_image) else "local_sketch"
+    return {
+        "mode": mode,
+        "has_sketch_paint": True,
+        "has_base_image": has_base_image,
+        "paint_coverage": cov,
+        "bbox_norm": bbox_norm,
+        "spatial_lock": spatial_lock,
+        "is_monochrome_lineart": bool(is_monochrome),
+    }
+
+
+def build_normalized_sketch_input_pil(
+    state: dict,
+    cw: int,
+    ch: int,
+    sketch_info: dict,
+    exclude_layer_ids=None,
+) -> Image.Image:
+    """Normalize a full_sketch canvas for diffusion model input without altering the UI canvas:
+    - Monochrome line art (whether drawn in white, black, or gray on dark canvas) -> crisp black lines
+      on pure white paper (#FFFFFF), matching standard sketch-to-image training distributions.
+    - Multi-color rough painting -> preserve painted colors composited onto pure white paper (#FFFFFF)."""
+    excl = set(exclude_layer_ids or ())
+    layers = state.get("layers") or []
+    is_mono = bool((sketch_info or {}).get("is_monochrome_lineart", True))
+
+    working = np.full((ch, cw, 3), 255, dtype=np.uint8)
+    alpha_union = np.zeros((ch, cw), dtype=np.float32)
+
+    for l in layers:
+        if not l.get("visible", True):
+            continue
+        if l.get("id") in excl:
+            continue
+        ltype = str(l.get("type") or "image").lower()
+        if ltype == "text":
+            if str(l.get("renderMode") or "ai_blend").lower() == "direct_overlay":
+                continue
+            txt_rgba = render_text_layer_rgba(l)
+            placed = _place_transformed_layer_rgba(txt_rgba, l, cw, ch, is_text=True)
+            working = _blend_rgba_onto_rgb(
+                working,
+                np.asarray(placed, dtype=np.uint8),
+                str(l.get("blendMode") or "normal"),
+                float(l.get("opacity", 1.0)),
+            )
+        elif ltype == "paint":
+            rel_p = str(l.get("path") or "").strip()
+            if not rel_p:
+                continue
+            full_p = resolve_stored_path(rel_p)
+            if not full_p:
+                continue
+            try:
+                src_pil = load_pil_rgba(full_p, 0.0)
+                placed = _place_transformed_layer_rgba(src_pil, l, cw, ch, is_paint=True)
+                p_rgba = np.asarray(placed, dtype=np.uint8)
+                op = max(0.0, min(1.0, float(l.get("opacity", 1.0))))
+                if is_mono and str(l.get("sketchMode") or "refine").lower().strip() != "direct_paint":
+                    a_f = (p_rgba[:, :, 3].astype(np.float32) / 255.0) * op
+                    alpha_union = np.maximum(alpha_union, a_f)
+                else:
+                    working = _blend_rgba_onto_rgb(working, p_rgba, str(l.get("blendMode") or "normal"), op)
+            except Exception:
+                continue
+
+    if is_mono and float(alpha_union.max()) > 0.0:
+        # Balanced graphite strokes (64, 64, 64) on pure white paper (255, 255, 255)
+        a_soft = cv2.GaussianBlur(np.clip(alpha_union, 0.0, 1.0), (0, 0), 0.6, borderType=cv2.BORDER_REPLICATE)
+        a_soft = np.clip(a_soft * 0.96, 0.0, 1.0)[:, :, None]
+        out_f = working.astype(np.float32) * (1.0 - a_soft) + 64.0 * a_soft
+        working = np.clip(np.round(out_f), 0, 255).astype(np.uint8)
+
+    return Image.fromarray(working, mode="RGB")
+
+
 def build_region_mask(cw: int, ch: int, bboxes: list, layers: list, feather_px: int = 0, exclude_layer_ids=None):
     excl = set(exclude_layer_ids or ())
     mask = np.zeros((ch, cw), dtype=np.float32)
@@ -654,16 +884,25 @@ def build_region_mask(cw: int, ch: int, bboxes: list, layers: list, feather_px: 
             mask = np.maximum(mask, bm)
             has_mask = True
     for l in (layers or []):
-        if not l.get("visible", True) or l.get("type") != "text":
+        if not l.get("visible", True):
             continue
         if l.get("id") in excl:
             continue
-        if str(l.get("renderMode") or "ai_blend") != "ai_blend":
-            continue
-        tm = single_text_layer_mask(cw, ch, l, pad_px=max(8, int(feather_px) + 4))
-        if float(tm.max()) > 0.0:
-            mask = np.maximum(mask, tm)
-            has_mask = True
+        ltype = str(l.get("type") or "image").lower()
+        if ltype == "text":
+            if str(l.get("renderMode") or "ai_blend") != "ai_blend":
+                continue
+            tm = single_text_layer_mask(cw, ch, l, pad_px=max(8, int(feather_px) + 4))
+            if float(tm.max()) > 0.0:
+                mask = np.maximum(mask, tm)
+                has_mask = True
+        elif ltype == "paint":
+            if str(l.get("sketchMode") or "refine").lower().strip() == "direct_paint":
+                continue
+            pm = single_paint_layer_mask(cw, ch, l, pad_px=max(12, int(feather_px) + 8))
+            if float(pm.max()) > 0.0:
+                mask = np.maximum(mask, pm)
+                has_mask = True
 
     if has_mask and feather_px and int(feather_px) > 0:
         k = int(feather_px) * 2 + 1
