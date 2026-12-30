@@ -227,8 +227,17 @@ const BACKEND_PROFILES = {
 
 function _getGraphLink(graph, linkId) {
     if (!graph || linkId == null) return null;
+    if (typeof graph.getLink === "function") {
+        const lk = graph.getLink(linkId);
+        if (lk) return lk;
+    }
+    if (graph._links && typeof graph._links.get === "function") {
+        const lk = graph._links.get(linkId);
+        if (lk) return lk;
+    }
     const links = graph.links;
-    return (links && typeof links.get === "function") ? links.get(linkId) : links?.[linkId];
+    if (!links) return null;
+    return (typeof links.get === "function") ? links.get(linkId) : links[linkId];
 }
 
 function _getGraphNodeById(graph, id) {
@@ -237,16 +246,105 @@ function _getGraphNodeById(graph, id) {
     return (graph._nodes || []).find((n) => n && n.id === id) || null;
 }
 
-function _pickUpstreamBackendInput(upNode, graph) {
+function _getNodeClassName(n) {
+    if (!n) return "";
+    return String(
+        n.comfyClass ||
+        n.type ||
+        n.constructor?.comfyClass ||
+        n.properties?.["Node name for S&R"] ||
+        ""
+    ).trim();
+}
+
+function _matchBackendProfileForNode(n) {
+    if (!n || n.mode === 2) return null; // skip muted backend nodes
+    const candidates = [
+        n.comfyClass,
+        n.type,
+        n.constructor?.comfyClass,
+        n.properties?.["Node name for S&R"],
+    ]
+        .filter(Boolean)
+        .map((s) => String(s).trim());
+    for (const prof of Object.values(BACKEND_PROFILES)) {
+        if (prof.nodeType && candidates.includes(prof.nodeType)) return prof;
+    }
+    return null;
+}
+
+function _readBooleanControlValue(upNode, graph, widgetIdx, depth = 0) {
+    if (!upNode || depth > 4) return null;
+    const inputs = Array.isArray(upNode.inputs) ? upNode.inputs : [];
+    const widgets = Array.isArray(upNode.widgets) ? upNode.widgets : [];
+    const w = widgetIdx >= 0 ? widgets[widgetIdx] : null;
+    const wName = String(w?.name || "").toLowerCase();
+
+    // Check if this boolean control is driven by an upstream linked node (e.g. PrimitiveBoolean)
+    const linkedBoolInp = inputs.find((inp) => {
+        if (!inp || inp.link == null) return false;
+        const nm = String(inp.name || "").toLowerCase();
+        return (wName && nm === wName) || nm === "select_b" || nm === "switch" || nm === "boolean" || nm === "select_true";
+    });
+    if (linkedBoolInp && graph) {
+        const lk = _getGraphLink(graph, linkedBoolInp.link);
+        const src = lk ? _getGraphNodeById(graph, lk.origin_id) : null;
+        if (src && Array.isArray(src.widgets) && src.widgets.length > 0) {
+            const sv = src.widgets[0]?.value;
+            if (typeof sv === "boolean") return sv;
+            if (sv === 0 || sv === 1 || sv === "true" || sv === "false") {
+                return sv === true || sv === 1 || sv === "true";
+            }
+        }
+    }
+    if (w) {
+        const val = w.value !== undefined ? w.value : upNode.widgets_values?.[widgetIdx];
+        if (val !== undefined) return Boolean(val);
+    }
+    return null;
+}
+
+function _resolveVirtualSetNodeInput(getNode, graph) {
+    if (!getNode || !graph) return null;
+    const cls = _getNodeClassName(getNode).toLowerCase();
+    if (!cls.includes("getnode") && cls !== "get_node" && cls !== "easy getnode") return null;
+    const nameVal = String(
+        getNode.widgets?.[0]?.value ?? getNode.widgets_values?.[0] ?? getNode.title ?? ""
+    ).trim();
+    if (!nameVal) return null;
+    const allNodes = Array.isArray(graph._nodes) ? graph._nodes : [];
+    for (const cand of allNodes) {
+        if (!cand || cand === getNode || cand.mode === 2) continue;
+        const cCls = _getNodeClassName(cand).toLowerCase();
+        if (!cCls.includes("setnode") && cCls !== "set_node" && cCls !== "easy setnode") continue;
+        const cName = String(
+            cand.widgets?.[0]?.value ?? cand.widgets_values?.[0] ?? cand.title ?? ""
+        ).trim();
+        if (cName === nameVal) {
+            const linked = (cand.inputs || []).find((i) => i && i.link != null);
+            if (linked) return linked;
+        }
+    }
+    return null;
+}
+
+function _pickUpstreamBackendInput(upNode, graph, originSlot = 0) {
+    // 0) Wireless GetNode -> matching SetNode input
+    const virtualInp = _resolveVirtualSetNodeInput(upNode, graph);
+    if (virtualInp) return { matched: true, input: virtualInp };
+
     const inputs = Array.isArray(upNode?.inputs) ? upNode.inputs : [];
     if (!inputs.length) return { matched: false, input: null };
 
     const widgets = Array.isArray(upNode?.widgets) ? upNode.widgets : [];
     const getWidgetVal = (w, idx) => (w && w.value !== undefined ? w.value : upNode?.widgets_values?.[idx]);
+    const upCls = _getNodeClassName(upNode).toLowerCase();
 
     // Data-carrying inputs (exclude pure control/selector widgets unless they are the only inputs)
     const dataInputs = inputs.filter((inp) => {
         if (!inp) return false;
+        const nm = String(inp.name || "").toLowerCase();
+        if (nm === "select_b" || nm === "switch" || nm === "boolean" || nm === "select_true") return false;
         if (inp.widget) {
             const t = String(inp.type || "").toUpperCase();
             if (t === "BOOLEAN" || t === "INT" || t === "FLOAT" || t === "COMBO" || t === "STRING") return false;
@@ -255,22 +353,41 @@ function _pickUpstreamBackendInput(upNode, graph) {
     });
     const candInputs = dataInputs.length ? dataInputs : inputs;
 
-    // 1) Boolean switch (e.g. ComfySwitchNode: switch -> on_true / on_false)
-    const boolWIdx = widgets.findIndex((w) => {
-        const wn = String(w?.name || "").toLowerCase();
-        return wn === "switch" || wn === "boolean" || wn === "select_true" || w?.type === "toggle";
-    });
-    if (boolWIdx >= 0) {
-        const bv = Boolean(getWidgetVal(widgets[boolWIdx], boolWIdx));
-        const wantName = bv ? "on_true" : "on_false";
-        const hit = inputs.find((i) => i && String(i.name || "").toLowerCase() === wantName);
-        if (hit) return { matched: true, input: hit };
-        if (candInputs.length >= 2) {
-            return { matched: true, input: bv ? candInputs[1] : candInputs[0] };
+    // 0.5) jvX_MultiSwitch: select_b chooses *_a vs *_b for the matching output slot index
+    if (upCls === "jvx_multiswitch" || inputs.some((i) => i && /^.+?_(a|b)$/i.test(String(i.name || "")))) {
+        const sbIdx = widgets.findIndex((w) => String(w?.name || "").toLowerCase() === "select_b");
+        const sbVal = _readBooleanControlValue(upNode, graph, sbIdx);
+        const wantSuffix = sbVal ? "_b" : "_a";
+        const suffixed = candInputs.filter((i) => String(i?.name || "").toLowerCase().endsWith(wantSuffix));
+        if (suffixed.length > 0) {
+            const slotIdx = Math.max(0, Math.min(suffixed.length - 1, Number(originSlot) || 0));
+            return { matched: true, input: suffixed[slotIdx] };
         }
     }
 
-    // 2) Named / Indexed selector widget (e.g. BranchNode `branch`, ImpactSwitch `select`, LazySwitch `index`)
+    // 1) Boolean switch (e.g. ComfySwitchNode: switch -> on_true / on_false)
+    const boolWIdx = widgets.findIndex((w) => {
+        const wn = String(w?.name || "").toLowerCase();
+        return wn === "switch" || wn === "boolean" || wn === "select_true" || wn === "select_b" || w?.type === "toggle";
+    });
+    const hasBoolInp = inputs.some((i) => {
+        const nm = String(i?.name || "").toLowerCase();
+        return nm === "switch" || nm === "boolean" || nm === "select_true" || nm === "select_b";
+    });
+    if (boolWIdx >= 0 || hasBoolInp) {
+        const bvRes = _readBooleanControlValue(upNode, graph, boolWIdx);
+        if (bvRes !== null) {
+            const bv = Boolean(bvRes);
+            const wantName = bv ? "on_true" : "on_false";
+            const hit = inputs.find((i) => i && String(i.name || "").toLowerCase() === wantName);
+            if (hit) return { matched: true, input: hit };
+            if (candInputs.length >= 2) {
+                return { matched: true, input: bv ? candInputs[1] : candInputs[0] };
+            }
+        }
+    }
+
+    // 2) Named / Indexed selector widget (e.g. BranchNode `branch`, ImpactSwitch `select`, LazySwitch / easy anythingIndexSwitch `index`)
     const selectorPriority = ["branch", "select", "index", "input", "active", "which", "slot", "choice", "mode"];
     let selWIdx = -1;
     for (const key of selectorPriority) {
@@ -308,15 +425,28 @@ function _pickUpstreamBackendInput(upNode, graph) {
             );
             if (ciHit) return { matched: true, input: ciHit };
 
-            // 2b) Numeric index (0-based or 1-based)
+            // 2b) Numeric index (0-based or 1-based: value0..N, input0..N, input_1..N, branch1..N, on_1..N)
             const numVal = Number(rawVal);
             if (Number.isInteger(numVal)) {
                 const bySuffix = candInputs.find((i) => {
                     const nm = String(i?.name || "").toLowerCase();
-                    return nm === `branch${numVal}` || nm === `input_${numVal}` || nm === `input${numVal}` || nm === `on_${numVal}`;
+                    return (
+                        nm === `branch${numVal}` ||
+                        nm === `branch_${numVal}` ||
+                        nm === `input_${numVal}` ||
+                        nm === `input${numVal}` ||
+                        nm === `value_${numVal}` ||
+                        nm === `value${numVal}` ||
+                        nm === `in_${numVal}` ||
+                        nm === `in${numVal}` ||
+                        nm === `opt_${numVal}` ||
+                        nm === `opt${numVal}` ||
+                        nm === `on_${numVal}`
+                    );
                 });
                 if (bySuffix) return { matched: true, input: bySuffix };
-                const hasZeroName = candInputs.some((i) => /(?:^|_)0$/.test(String(i?.name || "")));
+                // Detect 0-based naming (value0, input0, in0, input_0, etc.)
+                const hasZeroName = candInputs.some((i) => /(?:^|[^0-9])0$/.test(String(i?.name || "")));
                 const idx0 = hasZeroName ? numVal : (numVal >= 1 && numVal <= candInputs.length ? numVal - 1 : numVal);
                 if (idx0 >= 0 && idx0 < candInputs.length) {
                     return { matched: true, input: candInputs[idx0] };
@@ -325,14 +455,28 @@ function _pickUpstreamBackendInput(upNode, graph) {
         }
     }
 
-    // 3) Fallback (Reroute, Any Switch, Bypassed node): first connected non-muted input
+    // 3) Fallback (Reroute, rgthree Any Switch, Bypassed node): first connected branch that resolves to a non-muted node
     const linkedCands = candInputs.filter((i) => i && i.link != null);
     if (!linkedCands.length) return { matched: false, input: null };
-    for (const cInp of linkedCands) {
-        const lObj = _getGraphLink(graph, cInp.link);
+
+    const isBranchActive = (linkId, depth = 0, seen = new Set()) => {
+        if (linkId == null || depth > 8) return false;
+        const lObj = _getGraphLink(graph, linkId);
         const oNode = lObj ? _getGraphNodeById(graph, lObj.origin_id) : null;
-        // Skip muted (mode === 2) branches when doing Any-Switch fallback
-        if (oNode && oNode.mode !== 2) {
+        if (!oNode || seen.has(oNode.id)) return false;
+        if (oNode.mode === 2) return false; // Muted
+        seen.add(oNode.id);
+        if (_matchBackendProfileForNode(oNode)) return true;
+        const oCls = _getNodeClassName(oNode).toLowerCase();
+        if (oCls.includes("reroute") || oNode.mode === 4) {
+            const up = (oNode.inputs || []).find((x) => x && x.link != null);
+            return up ? isBranchActive(up.link, depth + 1, seen) : false;
+        }
+        return true;
+    };
+
+    for (const cInp of linkedCands) {
+        if (isBranchActive(cInp.link)) {
             return { matched: true, input: cInp };
         }
     }
@@ -350,20 +494,25 @@ function detectConnectedBackendProfile(node) {
         let curLinkId = inp.link;
         let firstUnknownType = "";
 
-        for (let depth = 0; depth < 16 && curLinkId != null; depth++) {
+        for (let depth = 0; depth < 24 && curLinkId != null; depth++) {
             const linkObj = _getGraphLink(graph, curLinkId);
             if (!linkObj) break;
             const originNode = _getGraphNodeById(graph, linkObj.origin_id);
             if (!originNode || visited.has(originNode.id)) break;
             visited.add(originNode.id);
 
-            const oType = String(originNode.type || originNode.comfyClass || "");
-            for (const prof of Object.values(BACKEND_PROFILES)) {
-                if (prof.nodeType && oType === prof.nodeType) return prof;
+            // If a direct backend node is muted, treat as disconnected (Canvas Only)
+            if (originNode.mode === 2) {
+                return BACKEND_PROFILES.canvas_only;
             }
+
+            const matchedProf = _matchBackendProfileForNode(originNode);
+            if (matchedProf) return matchedProf;
+
+            const oType = _getNodeClassName(originNode);
             if (!firstUnknownType && oType) firstUnknownType = oType;
 
-            const picked = _pickUpstreamBackendInput(originNode, graph);
+            const picked = _pickUpstreamBackendInput(originNode, graph, linkObj.origin_slot ?? 0);
             if (!picked.matched) break;
             if (!picked.input || picked.input.link == null) {
                 // Active branch/switch slot is explicitly unconnected -> treat as Canvas Only
@@ -613,10 +762,23 @@ function isLiveGraphNode(node) {
     if (!node || !node.graph || node.id == null || node.id === -1) return false;
     try {
         if (typeof node.graph.getNodeById === "function") {
-            return node.graph.getNodeById(node.id) === node;
+            const found = node.graph.getNodeById(node.id);
+            if (!found) return false;
+            if (found === node) return true;
+            // Vue Nodes 2.0 reactive Proxy may wrap the same LGraphNode instance
+            if (node.__jvxEditorInstanceId && found.__jvxEditorInstanceId === node.__jvxEditorInstanceId) {
+                return true;
+            }
+            return false;
         }
         const list = node.graph._nodes;
-        if (Array.isArray(list)) return list.includes(node);
+        if (Array.isArray(list)) {
+            if (list.includes(node)) return true;
+            if (node.__jvxEditorInstanceId) {
+                return list.some((n) => n && n.__jvxEditorInstanceId === node.__jvxEditorInstanceId);
+            }
+            return false;
+        }
     } catch {}
     return true;
 }
@@ -2101,6 +2263,36 @@ function captureBackendSettingsFromState(st) {
     });
 }
 
+const BACKEND_SETTINGS_LS_KEY = "jvx_image_editor_backend_settings_v1";
+
+function loadStoredBackendSettingsMap() {
+    try {
+        const raw = window.localStorage?.getItem(BACKEND_SETTINGS_LS_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+        const out = {};
+        for (const [k, v] of Object.entries(parsed)) {
+            if (!k || k === "canvas_only" || !v || typeof v !== "object") continue;
+            out[String(k)] = normalizeBackendSettingEntry(v);
+        }
+        return out;
+    } catch {
+        return {};
+    }
+}
+
+function saveStoredBackendSettingEntry(key, entry) {
+    if (!key || key === "canvas_only" || !entry || typeof entry !== "object") return;
+    try {
+        const map = loadStoredBackendSettingsMap();
+        map[String(key)] = normalizeBackendSettingEntry(entry);
+        window.localStorage?.setItem(BACKEND_SETTINGS_LS_KEY, JSON.stringify(map));
+    } catch {
+        // ignore storage quota / private mode errors
+    }
+}
+
 function defaultBgLayer() {
     return {
         name: "",
@@ -2297,6 +2489,7 @@ function normalizeState(raw) {
 // Main Studio UI Attachment
 // ---------------------------------------------------------------------------
 function attachImageEditorUI(node) {
+    node.__jvxEditorInstanceId = uid("inst");
     ensureStyles();
     sanitizeNodeProperties(node);
 
@@ -2529,7 +2722,9 @@ function attachImageEditorUI(node) {
         if (!state.backendSettings || typeof state.backendSettings !== "object") {
             state.backendSettings = {};
         }
-        state.backendSettings[_activeSettingsBackendKey] = captureBackendSettingsFromState(state);
+        const snap = captureBackendSettingsFromState(state);
+        state.backendSettings[_activeSettingsBackendKey] = snap;
+        saveStoredBackendSettingEntry(_activeSettingsBackendKey, snap);
     }
 
     let _persistTimer = null;
@@ -2979,12 +3174,16 @@ function attachImageEditorUI(node) {
     let _lastPolledBackendSig = "";
     function pollUpstreamBackendChange() {
         const prof = getActiveBackendProfile();
-        const sig = `${getBackendKey(prof) || "canvas_only"}|${prof.short}`;
+        const nextKey = getBackendKey(prof);
+        const sig = `${nextKey || "canvas_only"}|${prof.short}`;
         if (!_lastPolledBackendSig) {
             _lastPolledBackendSig = sig;
+            if (nextKey && _activeSettingsBackendKey !== nextKey) {
+                syncBackendBadge(true);
+            }
             return;
         }
-        if (sig !== _lastPolledBackendSig) {
+        if (sig !== _lastPolledBackendSig || (nextKey !== _activeSettingsBackendKey)) {
             _lastPolledBackendSig = sig;
             syncBackendBadge(true);
             if (viewMode === "angle") renderAnglePreview();
@@ -3273,8 +3472,8 @@ function attachImageEditorUI(node) {
         state.lastBackendId = key;
         _activeSettingsBackendKey = key;
         _pendingAdoptFromLegacyCustom = false;
-        persistState();
-        renderSidebar();
+        persistStateImmediate();
+        renderSidebar(true);
         renderCanvas();
         if (announce) {
             statusEl.textContent = `Applied ${prof.name} defaults (${prof.steps}st, CFG ${prof.cfg}, mult ${prof.multiple})`;
@@ -3288,8 +3487,8 @@ function attachImageEditorUI(node) {
         state.lastBackendId = key;
         _activeSettingsBackendKey = key;
         _pendingAdoptFromLegacyCustom = false;
-        persistState();
-        renderSidebar();
+        persistStateImmediate();
+        renderSidebar(true);
         renderCanvas();
         if (announce) {
             statusEl.textContent = `Restored ${prof.name} settings (${state.sampler.steps}st, CFG ${state.sampler.cfg}, ${state.sampler.sampler})`;
@@ -3342,7 +3541,7 @@ function attachImageEditorUI(node) {
                     persistState();
                     renderSidebar();
                 } else {
-                    const saved = state.backendSettings?.[nextKey];
+                    const saved = state.backendSettings?.[nextKey] || loadStoredBackendSettingsMap()[nextKey];
                     if (saved && typeof saved === "object") {
                         restoreBackendSettings(prof, saved, true);
                     } else {
@@ -8186,16 +8385,25 @@ function attachImageEditorUI(node) {
             inp.type = "number"; inp.className = "jvx-ie-input";
             inp.step = String(step); inp.min = String(min); inp.max = String(max);
             inp.value = fmtNum(obj[key], decimals);
-            const commit = () => {
+            const commit = (reformat = true) => {
                 const raw = parseFloat(inp.value);
-                const clamped = clamp(Number.isFinite(raw) ? raw : Number(obj[key] || min), min, max);
-                obj[key] = decimals > 0 ? Number(clamped.toFixed(decimals)) : Math.round(clamped);
-                inp.value = fmtNum(obj[key], decimals);
-                persistState();
-                if (onExtra) onExtra();
+                if (!Number.isFinite(raw)) {
+                    if (reformat) inp.value = fmtNum(obj[key], decimals);
+                    return;
+                }
+                const clamped = clamp(raw, min, max);
+                const nextVal = decimals > 0 ? Number(clamped.toFixed(decimals)) : Math.round(clamped);
+                const changed = nextVal !== obj[key];
+                obj[key] = nextVal;
+                if (reformat) inp.value = fmtNum(obj[key], decimals);
+                if (changed) {
+                    persistState();
+                    if (onExtra) onExtra();
+                }
             };
-            inp.addEventListener("change", commit);
-            inp.addEventListener("blur", () => { inp.value = fmtNum(obj[key], decimals); });
+            inp.addEventListener("input", () => commit(false));
+            inp.addEventListener("change", () => commit(true));
+            inp.addEventListener("blur", () => commit(true));
             f.append(l, inp);
             return f;
         };
@@ -8211,7 +8419,13 @@ function attachImageEditorUI(node) {
                 if (obj[key] === v) o.selected = true;
                 sel.append(o);
             }
-            sel.addEventListener("change", () => { obj[key] = sel.value; persistState(); });
+            sel.addEventListener("change", () => {
+                obj[key] = sel.value;
+                if (obj === state.sampler && (key === "sampler" || key === "scheduler")) {
+                    state.draft[key] = sel.value;
+                }
+                persistState();
+            });
             f.append(l, sel);
             return f;
         };
@@ -9018,6 +9232,7 @@ function attachImageEditorUI(node) {
             execState.stageTotal = 1;
             execState.stageLabel = mode === "draft" ? "⚡ Draft" : "▶ Full";
             setProgressUI("indeterminate", 0, mode === "draft" ? "⚡ Running Draft Preview..." : "▶ Running Full Generation...");
+            syncBackendBadge(true);
             await flushAllPaintLayers();
             state.runMode = mode;
             state.runNonce = (Number(state.runNonce) || 0) + 1;
@@ -9133,8 +9348,13 @@ function attachImageEditorUI(node) {
         updateIoBtnLabel();
         if (isLiveGraphNode(this)) {
             syncBackendBadge(true);
-            renderSidebar();
+            renderSidebar(true);
             if (viewMode === "angle") renderAnglePreview();
+            requestAnimationFrame(() => {
+                if (isLiveGraphNode(this)) {
+                    syncBackendBadge(true);
+                }
+            });
         }
         return r;
     };
@@ -9174,13 +9394,32 @@ function attachImageEditorUI(node) {
                 _pendingAdoptFromLegacyCustom = false;
                 if (!state.lastBackendId || state.lastBackendId === "custom" || state.lastBackendId === cfgKey) {
                     state.lastBackendId = cfgKey;
-                    state.backendSettings[cfgKey] = captureBackendSettingsFromState(state);
+                    const curSnap = captureBackendSettingsFromState(state);
+                    state.backendSettings[cfgKey] = curSnap;
+                    saveStoredBackendSettingEntry(cfgKey, curSnap);
                 } else {
-                    if (!state.backendSettings[state.lastBackendId]) {
-                        state.backendSettings[state.lastBackendId] = captureBackendSettingsFromState(state);
-                    }
-                    if (!state.backendSettings[cfgKey]) {
-                        state.backendSettings[cfgKey] = captureBackendSettingsFromState(state);
+                    // Save previous backend's settings before switching to cfgKey (NEVER overwrite cfgKey with old backend's values!)
+                    const prevSnap = captureBackendSettingsFromState(state);
+                    state.backendSettings[state.lastBackendId] = prevSnap;
+                    saveStoredBackendSettingEntry(state.lastBackendId, prevSnap);
+                    const restored = state.backendSettings[cfgKey] || loadStoredBackendSettingsMap()[cfgKey];
+                    if (restored && typeof restored === "object") {
+                        applyBackendSettingsSnapshot(restored, cfgProf.multiple);
+                    } else {
+                        applyBackendSettingsSnapshot({
+                            steps: cfgProf.steps,
+                            cfg: cfgProf.cfg,
+                            denoise: 1.0,
+                            sampler: cfgProf.sampler,
+                            scheduler: cfgProf.scheduler,
+                            draftScale: cfgProf.draftScale,
+                            draftSteps: cfgProf.draftSteps,
+                            draftCfg: clamp(Number(cfgProf.cfg ?? 1.0), 0.5, 10),
+                            draftSampler: cfgProf.sampler,
+                            draftScheduler: cfgProf.scheduler,
+                            multiple: cfgProf.multiple,
+                            guideMode: "auto",
+                        }, cfgProf.multiple);
                     }
                     state.lastBackendId = cfgKey;
                 }
