@@ -74,6 +74,8 @@ class Ideogram46Backend(ImageEditorBackend):
         self._last_primary_tensor = None
         self._cached_magic_prompt_state = None
         self._skip_magic_prompt = False
+        self._skip_snapback = False
+        self._magic_prompt_seed = 0
         self.last_expanded_prompt = ""
 
     def format_ref_tag(self, idx_1based: int) -> str:
@@ -112,7 +114,7 @@ class Ideogram46Backend(ImageEditorBackend):
         base_kw = {
             "clip": mp_clip,
             "prompt": src,
-            "seed": 0,
+            "seed": int(getattr(self, "_magic_prompt_seed", 0) or 0) & 0x7FFFFFFF,
             "max_length": 2048,
             "temperature": 0.7,
             "top_k": 20,
@@ -295,7 +297,7 @@ class Ideogram46Backend(ImageEditorBackend):
         )
 
         # Optional native Ideogram46Snapback post-pass (restores unchanged pixels from reference)
-        if self.use_snapback and self._last_primary_tensor is not None and has_comfy_node("Ideogram46Snapback"):
+        if self.use_snapback and (not getattr(self, "_skip_snapback", False)) and self._last_primary_tensor is not None and has_comfy_node("Ideogram46Snapback"):
             try:
                 ref_t = self._last_primary_tensor[:, :, :, :3]
                 if ref_t.ndim == 4 and (int(ref_t.shape[1]) != int(decoded.shape[1]) or int(ref_t.shape[2]) != int(decoded.shape[2])):

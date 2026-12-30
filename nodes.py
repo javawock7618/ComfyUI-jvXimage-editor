@@ -29,6 +29,7 @@ from .core.angle import (
     execute_backend_camera_angle_shot,
     format_angle_shot_label,
     is_identity_angle,
+    strip_camera_angle_clauses,
 )
 from .core.color import apply_color_grade_pil, is_color_grade_active
 from .core.face_detailer import detect_faces_rgb, run_face_detailer
@@ -890,6 +891,8 @@ class jvX_Image_Editor:
             used_seed = random.randint(0, 2**50 - 1)
         else:
             used_seed = base_seed
+        if hasattr(backend, "_magic_prompt_seed"):
+            backend._magic_prompt_seed = int(used_seed) & 0x7FFFFFFF
 
         t2i_scene_text, t2i_fg_items = ("", [])
         use_two_stage_t2i = False
@@ -1183,6 +1186,9 @@ class jvX_Image_Editor:
                         enc_resolution=enc_resolution,
                         image_list=[pil_to_tensor(s1_src_pil)],
                     )
+                    _exp_s1 = getattr(backend, "last_expanded_prompt", "") or ""
+                    if _exp_s1:
+                        stage_log.append(f"[MagicPrompt JSON]\n{_exp_s1}")
                     _, base_pil, out_w, out_h = backend.sample_and_decode(
                         positive=g_pos,
                         negative=g_neg,
@@ -1458,6 +1464,9 @@ class jvX_Image_Editor:
                 enc_resolution=enc_resolution,
                 image_list=base_enc_imgs,
             )
+            _exp_std = getattr(backend, "last_expanded_prompt", "") or ""
+            if _exp_std:
+                out_prompt = f"{out_prompt}\n\n[MagicPrompt JSON]\n{_exp_std}".strip()
 
             if use_regional_cond:
                 positive = backend.apply_regional_conditioning(
@@ -1710,11 +1719,12 @@ class jvX_Image_Editor:
             raw_global_only = effective_global_prompt
             global_for_angle = ""
             if raw_global_only and (not has_visible_bbox_prompt):
-                global_for_angle = (
+                raw_g_en = (
                     translate_to_english(raw_global_only)
                     if (translate_to_en or contains_non_ascii(raw_global_only))
                     else raw_global_only
                 )
+                global_for_angle = strip_camera_angle_clauses(raw_g_en)
 
             shot_tensors = []
             shot_pils = []

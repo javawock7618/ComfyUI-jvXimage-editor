@@ -53,7 +53,7 @@
 4. **統合レイヤースタック・Camera RAW 18 形式・カラーグレーディング・OS フォントテキスト：** BG レイヤー自動解像度同期、リアルタイム RAW 露出補正（`-3.0〜+3.0 EV`、`rawpy`）、レイヤー別・仕上げ用カラー調整、7 種ブレンドモード、40 段階 Undo/Redo、**手描きラフ自動清書対応ペイントレイヤー**（BG なし Sketch-to-Image ／ BG あり局所清書、`Sketch to Refine` / `Direct Paint` 切替）、OS システムフォント検索（`AI Blend` / `Direct Overlay`）。
 5. **2 段階クロップ＆ステッチ T2I レイアウトエンジン：** 空キャンバス＋BBox 実行時、Stage 1 で背景を生成し、Stage 2 で重なりクラスタを比例クロップ描画してシームレス合成。
 6. **3D カメラアングル（Beta — `MiniMax-H3-Image` / `Qwen-Image-Edit-2511` / `Ideogram 4.6 dev` 推奨）：**
-   - **`MiniMax-H3-Image` / `Ideogram 4.6 dev`（推奨）：** 上下（`-60°〜+90°`）・左右（`-180°〜+180°`）とも制限なしのネイティブ直接カメラプロンプトで 360° 視点変更。
+   - **`MiniMax-H3-Image` / `Ideogram 4.6 dev`（推奨）：** 上下（`-60°〜+90°`）・左右（`-180°〜+180°`）とも制限なしの簡潔な直接カメラ回転プロンプトで 360° 視点変更（Ideogram Snapback 自動バイパス・MagicPrompt シード連動・Global プロンプトの競合カメラ指示自動除外に対応）。
    - **`Qwen-Image-Edit-2511`（Multiple-Angles LoRA 併用推奨）：** `fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA`（`<sks>` 書式、8方位×4仰角×3距離＝96ポーズ）を Angle 有効時のみ自動適用し、風景を含む 360° 視点変更に対応。
    - **`Qwen-Image-2.1` / `FLUX 3 Image Klein`：** 上下（`-60°〜+90°`）は制限なし、左右は **`±45°`**（2 倍スケーリング：`±45°` で画面幅 `50%` 拡張、`15%〜50%`・既定 **`25%`** の可変グレー余白 `pan_outpaint` リレー）で空間拡張。Multi-Shot バッチ出力および BBox 編集 → アングル変換の自動 2 ステップ連携にも対応。
 7. **快適なスタジオ UI：** `⚡ Draft` / `▶ Run`（`ExecutionBlocker` 対応）、Before/After スプリット比較＋実行プロンプト確認＋`➕ Apply as Layer`、右サイドバー最下部ドックのライブサンプリングプレビュー（`Auto` / `Fast RGB` / `Off`）、ゼロ余白 `▸ I/O` 折りたたみ、**Nodes 2.0（Frontend 1.61+）＆ 1.0 完全対応**。
