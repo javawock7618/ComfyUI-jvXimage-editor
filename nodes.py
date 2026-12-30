@@ -46,7 +46,15 @@ from .core.canvas import (
     save_temp_png,
 )
 from .core.layout import (
+    CHAR_SHEET_BG_COLOR_MAP,
     assemble_prompt,
+    build_4col_char_sheet_prompt,
+    build_4col_shot_prompt,
+    compute_4col_panel_dims,
+    detect_4col_char_sheet_request,
+    prepare_h3_clean_ref_pil,
+    prepare_studio_ref_pil,
+    stitch_4col_char_sheet,
     build_edit_cluster_prompt,
     build_t2i_cluster_edit_prompt,
     cluster_foreground_bboxes,
@@ -879,6 +887,9 @@ class jvX_Image_Editor:
 
         if caps.force_cfg is not None:
             cfg = float(caps.force_cfg)
+        if abs(float(cfg) - 1.0) <= 1e-4:
+            # CFG 1.0 ignores negative conditioning; avoid wasted double VLM/VAE encoding on Qwen 2511 / Qwen 2.1
+            negative_prompt = ""
 
         enc_resolution = max(target_w, target_h)
         preview_mode_str = str(sampler_cfg.get("samplingPreview") or "auto")
@@ -945,6 +956,39 @@ class jvX_Image_Editor:
         ma_active = len(ma_shot_specs) > 0
         shots_ui_payload = None
         step1_bbox_fname = ""
+
+        # 4-Column Character Sheet Optimizer:
+        #   - "4shot" (default / Option 2): 4 individual high-res panel generations -> studio BG equalization & baseline stitch
+        #   - "1pass" (Option 1):           single-pass optimized 4-col layout prompt
+        #   - Legacy "4col" maps cleanly to "4shot"
+        cs_mode_raw = str(prompt_cfg.get("charSheetMode") or "off").lower().strip()
+        if cs_mode_raw == "4col":
+            cs_mode_raw = "4shot"
+        elif cs_mode_raw not in ("4shot", "1pass"):
+            cs_mode_raw = "off"
+        char_sheet_bg = str(prompt_cfg.get("charSheetBg") or "white").lower().strip()
+        if char_sheet_bg not in CHAR_SHEET_BG_COLOR_MAP:
+            char_sheet_bg = "white"
+        char_sheet_direct_json = bool(prompt_cfg.get("charSheetDirectJson", True))
+        char_sheet_magic_prompt = bool(prompt_cfg.get("charSheetMagicPrompt", True))
+        cs_supported_by_backend = bool(getattr(caps, "supports_char_sheet", True))
+        if cs_mode_raw in ("4shot", "1pass") and (not cs_supported_by_backend):
+            print(f"[ComfyUI-jvXimage-editor] 4-Col Character Sheet skipped: not supported by {caps.display_name}.")
+        char_sheet_eligible = (
+            cs_supported_by_backend
+            and (not ma_active)
+            and (not has_visible_bbox_prompt)
+            and (sketch_mode == "")
+            and (not has_ai_blend_text)
+            and (not use_two_stage_t2i)
+        )
+        char_sheet_auto_hit = (
+            char_sheet_eligible
+            and (cs_mode_raw == "off")
+            and detect_4col_char_sheet_request(effective_global_prompt)
+        )
+        char_sheet_4shot_active = char_sheet_eligible and (cs_mode_raw == "4shot" or char_sheet_auto_hit)
+        char_sheet_active = char_sheet_eligible and (cs_mode_raw == "1pass")
 
         out_w, out_h = target_w, target_h
 
@@ -1432,6 +1476,332 @@ class jvX_Image_Editor:
                 out_prompt = final_prompt
 
 
+        elif char_sheet_4shot_active:
+            # -------------------------------------------------------------
+            # Option 2: 4-Shot Individual Generation -> Seamless 4-Column Sheet
+            # Order: 1) Front Full (establishes full-body outfit/shoes),
+            #        2) Face Close-up (direct from original ref for zero drift),
+            #        3) Side Full (strict 90° profile, anchored to orig + Front),
+            #        4) Back Full (strict 180° rear, anchored to orig + Front),
+            #        5) Studio BG equalization, head/floor baseline alignment & stitch.
+            # -------------------------------------------------------------
+            cs_bg_rgb = CHAR_SHEET_BG_COLOR_MAP[char_sheet_bg]
+            use_h3_cs_format = (caps.backend_id == "minimax_h3")
+            panel_w, panel_h = compute_4col_panel_dims(
+                target_w=target_w,
+                target_h=target_h,
+                eff_mult=eff_mult,
+                is_draft=is_draft,
+                draft_scale=float(draft_cfg.get("scale", caps.default_draft_scale)) if is_draft else 1.0,
+                min_draft_side=int(getattr(caps, "min_draft_side", 256) or 256),
+                min_crop_long=int(getattr(caps, "min_crop_long", 1024) or 1024),
+                backend_id=caps.backend_id,
+            )
+            panel_enc_res = max(panel_w, panel_h)
+            use_4shot_json = bool(
+                (not is_t2i)
+                and (caps.backend_id == "ideogram_46")
+                and (not char_sheet_magic_prompt)
+            )
+            skip_4shot_mp = bool(
+                (caps.backend_id == "ideogram_46")
+                and (not char_sheet_magic_prompt)
+            )
+
+            # Extract clean undistorted character reference (no dark 2:1 letterbox bars!)
+            panel_ref1_pil = None
+            panel_ref1_t = None
+            if not is_t2i:
+                _orig_ref_pil = composite_pil
+                _bg_layer_4s = state.get("bgLayer") or {}
+                _bg_rel_4s = str(_bg_layer_4s.get("path") or "").strip()
+                _vis_fg_4s = [l for l in stage1_layers if l.get("visible", True)]
+                _has_bg_4s = bool(_bg_rel_4s and _bg_layer_4s.get("visible", True))
+                if _has_bg_4s and (not _vis_fg_4s):
+                    _full_bg_4s = resolve_stored_path(_bg_rel_4s)
+                    if _full_bg_4s:
+                        try:
+                            _bg_raw_4s = load_pil_rgba(_full_bg_4s, float(_bg_layer_4s.get("rawExposure") or 0.0))
+                            if is_color_grade_active(_bg_layer_4s.get("color")):
+                                _bg_raw_4s = apply_color_grade_pil(_bg_raw_4s, _bg_layer_4s.get("color"))
+                            if has_output_color and applied_pre_output_color:
+                                _bg_raw_4s = apply_color_grade_pil(_bg_raw_4s, output_color_cfg)
+                            _orig_ref_pil = _bg_raw_4s
+                        except Exception as _bg_err_4s:
+                            print(f"[ComfyUI-jvXimage-editor] 4-Shot raw BG load fallback: {_bg_err_4s}")
+                elif (not _has_bg_4s) and len(_vis_fg_4s) == 1 and str(_vis_fg_4s[0].get("type") or "image").lower() == "image":
+                    _fg0 = _vis_fg_4s[0]
+                    _fg_rot = abs(float(_fg0.get("rotation") or 0.0))
+                    _fg_rel = str(_fg0.get("path") or "").strip()
+                    if _fg_rel and _fg_rot <= 1e-3:
+                        _full_fg_4s = resolve_stored_path(_fg_rel)
+                        if _full_fg_4s:
+                            try:
+                                _fg_raw_4s = load_pil_rgba(_full_fg_4s, float(_fg0.get("rawExposure") or 0.0) if _fg0.get("isRaw") else 0.0)
+                                if is_color_grade_active(_fg0.get("color")):
+                                    _fg_raw_4s = apply_color_grade_pil(_fg_raw_4s, _fg0.get("color"))
+                                if has_output_color and applied_pre_output_color:
+                                    _fg_raw_4s = apply_color_grade_pil(_fg_raw_4s, output_color_cfg)
+                                _orig_ref_pil = _fg_raw_4s
+                            except Exception as _fg_err_4s:
+                                print(f"[ComfyUI-jvXimage-editor] 4-Shot raw FG layer load fallback: {_fg_err_4s}")
+                if use_h3_cs_format:
+                    panel_ref1_pil = prepare_h3_clean_ref_pil(_orig_ref_pil, bg_rgb=cs_bg_rgb, max_short_edge=2048)
+                elif caps.backend_id == "qwen_edit_2511":
+                    # TextEncodeQwenImageEditPlus preserves image1 aspect ratio natively; avoid shrinking inside portrait padding
+                    panel_ref1_pil = prepare_h3_clean_ref_pil(_orig_ref_pil, bg_rgb=cs_bg_rgb, max_short_edge=1024)
+                else:
+                    panel_ref1_pil = prepare_studio_ref_pil(_orig_ref_pil, panel_w, panel_h, bg_rgb=cs_bg_rgb)
+                panel_ref1_t = pil_to_tensor(panel_ref1_pil)
+
+            q25_angle_model = None
+            q25_ma_active = False
+            if caps.backend_id == "qwen_edit_2511" and hasattr(backend, "get_multi_angle_model_and_state"):
+                try:
+                    q25_angle_model, q25_ma_active, _q25_lbl = backend.get_multi_angle_model_and_state()
+                except Exception:
+                    q25_angle_model, q25_ma_active = None, False
+
+            face_detailer_cfg_4s = state.get("faceDetailer") or {"mode": "auto"}
+            _cs_bg_desc_map = {
+                "white": "a clean solid pure white studio background (#FFFFFF)",
+                "light_gray": "a clean solid light neutral gray studio background",
+                "neutral": "a clean flat seamless neutral studio backdrop",
+            }
+            _cs_bg_desc_4s = _cs_bg_desc_map.get(char_sheet_bg, _cs_bg_desc_map["white"])
+
+            def _run_cs_panel(shot_key: str, step_idx: int, step_label: str, ref_imgs: list, seed_off: int, custom_prompt: str = "", model_override=None):
+                emit_editor_status(
+                    unique_id,
+                    f"[{caps.display_name}] 4-Shot {step_idx + 1}/4: {step_label}",
+                    step_idx,
+                    5,
+                    "sampling",
+                )
+                s_seed = (used_seed + seed_off) & 0xFFFFFFFFFFFFFFFF
+                p_is_t2i = (len(ref_imgs) == 0)
+                has_sec = (len(ref_imgs) >= 2)
+                if custom_prompt:
+                    s_prompt = custom_prompt
+                else:
+                    s_prompt = build_4col_shot_prompt(
+                        shot_key=shot_key,
+                        primary_tag=backend.format_ref_tag(1),
+                        secondary_tag=backend.format_ref_tag(2) if has_sec else "",
+                        is_t2i=p_is_t2i,
+                        extra_prompt=effective_global_prompt,
+                        bg_style=char_sheet_bg,
+                        use_ideogram_json=(use_4shot_json and not p_is_t2i),
+                        translate_to_en=translate_to_en,
+                        use_minimax_h3_format=use_h3_cs_format,
+                    )
+
+                # Prepare official Direct JSON safety fallback for Ideogram 4.6 MagicPrompt runs
+                ideo_fb_json = ""
+                use_ideo_mp_stab = (
+                    (caps.backend_id == "ideogram_46")
+                    and (not skip_4shot_mp)
+                    and (not custom_prompt)
+                )
+                if use_ideo_mp_stab and (not p_is_t2i):
+                    ideo_fb_json = build_4col_shot_prompt(
+                        shot_key=shot_key,
+                        primary_tag=backend.format_ref_tag(1),
+                        secondary_tag=backend.format_ref_tag(2) if has_sec else "",
+                        is_t2i=False,
+                        extra_prompt=effective_global_prompt,
+                        bg_style=char_sheet_bg,
+                        use_ideogram_json=True,
+                        translate_to_en=translate_to_en,
+                    )
+
+                prev_mp_seed = getattr(backend, "_magic_prompt_seed", 0)
+                prev_skip_mp = getattr(backend, "_skip_magic_prompt", False)
+                prev_skip_sb = getattr(backend, "_skip_snapback", False)
+                prev_mp_temp = getattr(backend, "_magic_prompt_temp", None)
+                prev_mp_topk = getattr(backend, "_magic_prompt_top_k", None)
+                prev_mp_topp = getattr(backend, "_magic_prompt_top_p", None)
+                prev_mp_val = getattr(backend, "_magic_prompt_validate_json", False)
+                prev_mp_fb = getattr(backend, "_magic_prompt_fallback_prompt", "")
+                if hasattr(backend, "_magic_prompt_seed"):
+                    backend._magic_prompt_seed = int(s_seed) & 0x7FFFFFFF
+                if skip_4shot_mp and hasattr(backend, "_skip_magic_prompt"):
+                    backend._skip_magic_prompt = True
+                if hasattr(backend, "_skip_snapback"):
+                    backend._skip_snapback = True
+                if use_ideo_mp_stab:
+                    if hasattr(backend, "_magic_prompt_temp"):
+                        backend._magic_prompt_temp = 0.25
+                    if hasattr(backend, "_magic_prompt_top_k"):
+                        backend._magic_prompt_top_k = 12
+                    if hasattr(backend, "_magic_prompt_top_p"):
+                        backend._magic_prompt_top_p = 0.70
+                    if hasattr(backend, "_magic_prompt_validate_json"):
+                        backend._magic_prompt_validate_json = True
+                    if hasattr(backend, "_magic_prompt_fallback_prompt"):
+                        backend._magic_prompt_fallback_prompt = ideo_fb_json
+                try:
+                    pos_s, neg_s, lat_s = backend.encode(
+                        prompt=s_prompt,
+                        negative_prompt=negative_prompt,
+                        target_w=panel_w,
+                        target_h=panel_h,
+                        enc_resolution=panel_enc_res,
+                        image_list=ref_imgs,
+                    )
+                    exp_s = getattr(backend, "last_expanded_prompt", "") or ""
+                    mp_st = getattr(backend, "last_magic_prompt_status", "") or ""
+                    _d_t, p_pil, ow_s, oh_s = backend.sample_and_decode(
+                        positive=pos_s,
+                        negative=neg_s,
+                        latent=lat_s,
+                        target_w=panel_w,
+                        target_h=panel_h,
+                        enc_resolution=panel_enc_res,
+                        seed=s_seed,
+                        steps=steps,
+                        cfg=cfg,
+                        sampler_name=sampler_name,
+                        scheduler=scheduler,
+                        denoise=1.0,
+                        force_zero_latent=True,
+                        preview_mode=preview_mode_str,
+                        model_override=model_override,
+                    )
+                finally:
+                    if hasattr(backend, "_magic_prompt_seed"):
+                        backend._magic_prompt_seed = prev_mp_seed
+                    if skip_4shot_mp and hasattr(backend, "_skip_magic_prompt"):
+                        backend._skip_magic_prompt = prev_skip_mp
+                    if hasattr(backend, "_skip_snapback"):
+                        backend._skip_snapback = prev_skip_sb
+                    if hasattr(backend, "_magic_prompt_temp"):
+                        backend._magic_prompt_temp = prev_mp_temp
+                    if hasattr(backend, "_magic_prompt_top_k"):
+                        backend._magic_prompt_top_k = prev_mp_topk
+                    if hasattr(backend, "_magic_prompt_top_p"):
+                        backend._magic_prompt_top_p = prev_mp_topp
+                    if hasattr(backend, "_magic_prompt_validate_json"):
+                        backend._magic_prompt_validate_json = prev_mp_val
+                    if hasattr(backend, "_magic_prompt_fallback_prompt"):
+                        backend._magic_prompt_fallback_prompt = prev_mp_fb
+
+                p_pil = p_pil.convert("RGB")
+                if (ow_s, oh_s) != (panel_w, panel_h):
+                    p_pil = p_pil.resize((panel_w, panel_h), Image.Resampling.LANCZOS)
+                mp_note = f" • MP={mp_st}" if mp_st else ""
+                log_s = f"[{step_label} • {panel_w}×{panel_h} • seed {s_seed}{mp_note}]\n{s_prompt}"
+                if exp_s:
+                    log_s = f"{log_s}\n\n[MagicPrompt JSON]\n{exp_s}"
+                return p_pil, log_s, s_seed
+
+            # 1) Generate Front Full-Body first (establishes shoes, pants/skirt & full-body proportions)
+            front_refs = [] if is_t2i else [panel_ref1_t]
+            front_pil, front_log, front_seed = _run_cs_panel("front", 0, "2: Front Full", front_refs, 0)
+            if (not is_draft) and str(face_detailer_cfg_4s.get("mode") or "auto").lower().strip() != "off":
+                _fd_bbs = (
+                    [{"id": "_cs_face", "visible": True, "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "action": "edit"}]
+                    if panel_ref1_t is not None
+                    else []
+                )
+                _fd_refs = {"_cs_face": panel_ref1_t} if panel_ref1_t is not None else {}
+                _fd_cfg_eff = dict(face_detailer_cfg_4s)
+                if use_h3_cs_format:
+                    try:
+                        _raw_dn = float(_fd_cfg_eff.get("denoise", 0.45) if _fd_cfg_eff.get("denoise") is not None else 0.45)
+                    except (TypeError, ValueError):
+                        _raw_dn = 0.45
+                    _fd_cfg_eff["denoise"] = min(_raw_dn, 0.22)
+                front_pil, _fd_front_log = run_face_detailer(
+                    pil_img=front_pil,
+                    backend=backend,
+                    face_cfg=_fd_cfg_eff,
+                    bboxes=_fd_bbs,
+                    bbox_ref_tensors=_fd_refs,
+                    negative_prompt=negative_prompt,
+                    seed=front_seed,
+                    steps=steps,
+                    cfg=cfg,
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    preview_mode=preview_mode_str,
+                    global_prompt_text="",
+                    unique_id=unique_id,
+                    is_draft=is_draft,
+                )
+                if _fd_front_log:
+                    front_log = f"{front_log}\n{_fd_front_log}"
+            front_t = pil_to_tensor(front_pil)
+
+            # 2) Generate Face Close-up directly from original ref (zero drift) or from Front in T2I
+            face_refs = [front_t] if is_t2i else [panel_ref1_t]
+            face_pil, face_log, _face_seed = _run_cs_panel("face", 1, "1: Face Close-up", face_refs, 101)
+
+            # 3) Generate Side Full-Body (strict 90° profile facing right)
+            if q25_ma_active and q25_angle_model is not None:
+                side_refs = [front_t]
+                side_custom = f"<sks> right side view eye-level shot wide shot. Full-body standing pose from head to toe on {_cs_bg_desc_4s}, single character only, no text, no borders."
+                side_pil, side_log, _side_seed = _run_cs_panel("side", 2, "3: Side Full", side_refs, 202, custom_prompt=side_custom, model_override=q25_angle_model)
+            else:
+                side_refs = [front_t] if (is_t2i or int(caps.max_ref_images) < 2) else [panel_ref1_t, front_t]
+                side_pil, side_log, _side_seed = _run_cs_panel("side", 2, "3: Side Full", side_refs, 202)
+
+            # 4) Generate Back Full-Body (strict 180° straight rear view, not looking back)
+            if q25_ma_active and q25_angle_model is not None:
+                back_refs = [front_t]
+                back_custom = f"<sks> back view eye-level shot wide shot. Full-body straight rear view from head to toe facing strictly away from the camera on {_cs_bg_desc_4s}, single character only, no text, no borders."
+                back_pil, back_log, _back_seed = _run_cs_panel("back", 3, "4: Back Full", back_refs, 303, custom_prompt=back_custom, model_override=q25_angle_model)
+            else:
+                back_refs = [front_t] if (is_t2i or int(caps.max_ref_images) < 2) else [panel_ref1_t, front_t]
+                back_pil, back_log, _back_seed = _run_cs_panel("back", 3, "4: Back Full", back_refs, 303)
+
+            # 5) Studio BG Equalization, Head/Floor Baseline Alignment & Seamless 4-Column Stitch
+            emit_editor_status(
+                unique_id,
+                f"[{caps.display_name}] Stitching 4-Col Sheet ({target_w}×{target_h})",
+                4,
+                5,
+                "sampling",
+            )
+            after_pil = stitch_4col_char_sheet(
+                panel_pils=[face_pil, front_pil, side_pil, back_pil],
+                out_w=target_w,
+                out_h=target_h,
+                bg_style=char_sheet_bg,
+            )
+            if has_direct_text:
+                after_pil = apply_direct_overlay_text_layers(after_pil, layers, cw, ch)
+            if has_output_color and (not applied_pre_output_color):
+                after_pil = apply_color_grade_pil(after_pil, output_color_cfg)
+            out_w, out_h = after_pil.size
+            final_decoded = pil_to_tensor(after_pil)
+
+            mp_lbl = (
+                "MagicPrompt=ON(temp0.25+JSON Guard)"
+                if (caps.backend_id == "ideogram_46" and char_sheet_magic_prompt)
+                else ("Direct JSON" if use_4shot_json else ("H3 imageN/Subject (fully preserved)" if use_h3_cs_format else ("Q2511 Multi-Angle LoRA" if q25_ma_active else "Plain")))
+            )
+            auto_sfx = " • Auto-Detected" if char_sheet_auto_hit else ""
+            sb_sfx = " • Snapback=OFF" if caps.backend_id == "ideogram_46" else ""
+            sheet_hdr = (
+                f"[{caps.display_name} • 4-Shot Character Sheet Stitch "
+                f"({mp_lbl}{sb_sfx} • BG={char_sheet_bg} • panel={panel_w}×{panel_h} -> sheet={out_w}×{out_h}{auto_sfx})]"
+            )
+            out_prompt = f"{sheet_hdr}\n\n{face_log}\n\n{front_log}\n\n{side_log}\n\n{back_log}"
+
+            after_fname = save_temp_png(after_pil, prefix="after")
+            p1_fname = save_temp_png(face_pil, prefix="cs_face")
+            p2_fname = save_temp_png(front_pil, prefix="cs_front")
+            p3_fname = save_temp_png(side_pil, prefix="cs_side")
+            p4_fname = save_temp_png(back_pil, prefix="cs_back")
+            shots_ui_payload = [
+                {"label": "4-Col Sheet (Stitched)", "shortLabel": "Sheet", "after": after_fname, "prompt": out_prompt},
+                {"label": "1: Face Close-up", "shortLabel": "Face", "after": p1_fname, "prompt": face_log},
+                {"label": "2: Front Full-Body", "shortLabel": "Front", "after": p2_fname, "prompt": front_log},
+                {"label": "3: Side Full-Body", "shortLabel": "Side", "after": p3_fname, "prompt": side_log},
+                {"label": "4: Back Full-Body", "shortLabel": "Back", "after": p4_fname, "prompt": back_log},
+            ]
+
         elif (not ma_active) or has_visible_bbox_prompt:
             mode_lbl = "Draft" if is_draft else "Full"
             emit_editor_status(unique_id, f"[{caps.display_name}] {mode_lbl}: Encoding & Sampling", 0, 1, "sampling")
@@ -1449,6 +1819,86 @@ class jvX_Image_Editor:
                 else list(image_list)
             )
 
+            use_cs_direct_json = bool(
+                char_sheet_active
+                and (not is_t2i)
+                and (caps.backend_id == "ideogram_46")
+                and char_sheet_direct_json
+            )
+            skip_cs_magic_t2i = bool(
+                char_sheet_active
+                and is_t2i
+                and (caps.backend_id == "ideogram_46")
+                and char_sheet_direct_json
+            )
+            if char_sheet_active:
+                if float(target_w) / float(max(1, target_h)) < 1.50:
+                    print(
+                        f"[ComfyUI-jvXimage-editor] Tip: 4-Col Character Sheet works best on 2:1 (e.g. 1536x768) "
+                        f"or 16:9 (e.g. 1536x864); current target is {target_w}x{target_h}."
+                    )
+                base_enc_prompt = build_4col_char_sheet_prompt(
+                    primary_tag=primary_tag,
+                    is_t2i=is_t2i,
+                    extra_prompt=effective_global_prompt,
+                    bg_style=char_sheet_bg,
+                    use_ideogram_json=use_cs_direct_json,
+                    translate_to_en=translate_to_en,
+                    use_minimax_h3_format=(caps.backend_id == "minimax_h3"),
+                )
+                cs_tag = (
+                    "Direct JSON"
+                    if use_cs_direct_json
+                    else ("Plain • MagicPrompt=OFF" if skip_cs_magic_t2i else "Plain 4-Col")
+                )
+                auto_sfx = " • Auto-Detected" if char_sheet_auto_hit else ""
+                sb_sfx = " • Snapback=OFF" if caps.backend_id == "ideogram_46" else ""
+                out_prompt = (
+                    f"[{caps.display_name} • 4-Col Character Sheet ({cs_tag}{sb_sfx} • BG={char_sheet_bg}{auto_sfx})]\n"
+                    f"{base_enc_prompt}"
+                )
+                # Replace dark letterbox padding with clean studio background & keep aspect ratio (no stretching in encode!)
+                if (not is_t2i) and base_enc_imgs:
+                    _bg_layer_cs = state.get("bgLayer") or {}
+                    _bg_rel_cs = str(_bg_layer_cs.get("path") or "").strip()
+                    _vis_fg_cs = [l for l in stage1_layers if l.get("visible", True)]
+                    _has_bg_cs = bool(_bg_rel_cs and _bg_layer_cs.get("visible", True))
+                    _raw_cs_pil = None
+                    if _has_bg_cs and (not _vis_fg_cs):
+                        _full_bg_cs = resolve_stored_path(_bg_rel_cs)
+                        if _full_bg_cs:
+                            try:
+                                _raw_cs_pil = load_pil_rgba(_full_bg_cs, float(_bg_layer_cs.get("rawExposure") or 0.0))
+                                if is_color_grade_active(_bg_layer_cs.get("color")):
+                                    _raw_cs_pil = apply_color_grade_pil(_raw_cs_pil, _bg_layer_cs.get("color"))
+                            except Exception as _cs_err:
+                                print(f"[ComfyUI-jvXimage-editor] Character Sheet studio BG fit skipped: {_cs_err}")
+                    elif (not _has_bg_cs) and len(_vis_fg_cs) == 1 and str(_vis_fg_cs[0].get("type") or "image").lower() == "image":
+                        _fg0_cs = _vis_fg_cs[0]
+                        _fg_rel_cs = str(_fg0_cs.get("path") or "").strip()
+                        if _fg_rel_cs and abs(float(_fg0_cs.get("rotation") or 0.0)) <= 1e-3:
+                            _full_fg_cs = resolve_stored_path(_fg_rel_cs)
+                            if _full_fg_cs:
+                                try:
+                                    _raw_cs_pil = load_pil_rgba(_full_fg_cs, float(_fg0_cs.get("rawExposure") or 0.0) if _fg0_cs.get("isRaw") else 0.0)
+                                    if is_color_grade_active(_fg0_cs.get("color")):
+                                        _raw_cs_pil = apply_color_grade_pil(_raw_cs_pil, _fg0_cs.get("color"))
+                                except Exception as _cs_err:
+                                    print(f"[ComfyUI-jvXimage-editor] Character Sheet FG layer fit skipped: {_cs_err}")
+                    if _raw_cs_pil is not None:
+                        if has_output_color and applied_pre_output_color:
+                            _raw_cs_pil = apply_color_grade_pil(_raw_cs_pil, output_color_cfg)
+                        _cs_bg_rgb_1p = CHAR_SHEET_BG_COLOR_MAP[char_sheet_bg]
+                        if caps.backend_id in ("minimax_h3", "qwen_edit_2511"):
+                            _cs_fit_pil = prepare_h3_clean_ref_pil(
+                                _raw_cs_pil,
+                                bg_rgb=_cs_bg_rgb_1p,
+                                max_short_edge=2048 if caps.backend_id == "minimax_h3" else 1024,
+                            )
+                        else:
+                            _cs_fit_pil = prepare_studio_ref_pil(_raw_cs_pil, target_w, target_h, bg_rgb=_cs_bg_rgb_1p)
+                        base_enc_imgs = [pil_to_tensor(_cs_fit_pil)] + list(base_enc_imgs[1:])
+
             if is_draft and (not is_t2i) and base_enc_imgs and base_enc_imgs[0] is not None:
                 im0 = base_enc_imgs[0]
                 if im0.ndim == 4 and (int(im0.shape[1]) != int(target_h) or int(im0.shape[2]) != int(target_w)):
@@ -1456,14 +1906,22 @@ class jvX_Image_Editor:
                     base_enc_imgs[0] = torch.nn.functional.interpolate(
                         im0.movedim(-1, 1), size=(int(target_h), int(target_w)), mode="area"
                     ).movedim(1, -1).contiguous()
-            positive, negative, latent = backend.encode(
-                prompt=base_enc_prompt,
-                negative_prompt=negative_prompt,
-                target_w=target_w,
-                target_h=target_h,
-                enc_resolution=enc_resolution,
-                image_list=base_enc_imgs,
-            )
+
+            _prev_skip_mp_cs = getattr(backend, "_skip_magic_prompt", False)
+            if skip_cs_magic_t2i and hasattr(backend, "_skip_magic_prompt"):
+                backend._skip_magic_prompt = True
+            try:
+                positive, negative, latent = backend.encode(
+                    prompt=base_enc_prompt,
+                    negative_prompt=negative_prompt,
+                    target_w=target_w,
+                    target_h=target_h,
+                    enc_resolution=enc_resolution,
+                    image_list=base_enc_imgs,
+                )
+            finally:
+                if skip_cs_magic_t2i and hasattr(backend, "_skip_magic_prompt"):
+                    backend._skip_magic_prompt = _prev_skip_mp_cs
             _exp_std = getattr(backend, "last_expanded_prompt", "") or ""
             if _exp_std:
                 out_prompt = f"{out_prompt}\n\n[MagicPrompt JSON]\n{_exp_std}".strip()
@@ -1494,21 +1952,28 @@ class jvX_Image_Editor:
             if (not is_t2i) and (sketch_mode != "full_sketch") and has_mask and (not eff_global_text):
                 latent = backend.maybe_attach_noise_mask(latent, mask_np, target_w, target_h)
 
-            final_decoded, after_pil, out_w, out_h = backend.sample_and_decode(
-                positive=positive,
-                negative=negative,
-                latent=latent,
-                target_w=target_w,
-                target_h=target_h,
-                enc_resolution=enc_resolution,
-                seed=used_seed,
-                steps=steps,
-                cfg=cfg,
-                sampler_name=sampler_name,
-                scheduler=scheduler,
-                denoise=denoise,
-                preview_mode=preview_mode_str,
-            )
+            _prev_skip_sb_cs = getattr(backend, "_skip_snapback", False)
+            if char_sheet_active and hasattr(backend, "_skip_snapback"):
+                backend._skip_snapback = True
+            try:
+                final_decoded, after_pil, out_w, out_h = backend.sample_and_decode(
+                    positive=positive,
+                    negative=negative,
+                    latent=latent,
+                    target_w=target_w,
+                    target_h=target_h,
+                    enc_resolution=enc_resolution,
+                    seed=used_seed,
+                    steps=steps,
+                    cfg=cfg,
+                    sampler_name=sampler_name,
+                    scheduler=scheduler,
+                    denoise=denoise,
+                    preview_mode=preview_mode_str,
+                )
+            finally:
+                if char_sheet_active and hasattr(backend, "_skip_snapback"):
+                    backend._skip_snapback = _prev_skip_sb_cs
 
             preserve_mode = str(prompt_cfg.get("preserveUnmasked") or "auto").lower().strip()
             has_global_prompt = bool(effective_global_prompt)
@@ -1535,7 +2000,7 @@ class jvX_Image_Editor:
                     feather_px=feather_px,
                 )
                 final_decoded = pil_to_tensor(after_pil)
-            elif (not is_t2i) and (sketch_mode != "full_sketch") and preserve_mode != "off" and (not (caps.use_json_bbox_prompt and has_mask)):
+            elif (not is_t2i) and (not char_sheet_active) and (sketch_mode != "full_sketch") and preserve_mode != "off" and (not (caps.use_json_bbox_prompt and has_mask)):
                 after_pil = align_global_edit_pixel_shift(
                     orig_pil=composite_pil,
                     gen_pil=after_pil,
@@ -1644,7 +2109,7 @@ class jvX_Image_Editor:
         face_detailer_cfg = state.get("faceDetailer") or {"mode": "auto"}
         global_text_for_fd = effective_global_prompt
 
-        if not ma_active:
+        if (not ma_active) and (not char_sheet_4shot_active):
             after_pil, fd_log = run_face_detailer(
                 pil_img=after_pil,
                 backend=backend,
@@ -1675,7 +2140,7 @@ class jvX_Image_Editor:
                 final_decoded = pil_to_tensor(after_pil)
 
             after_fname = save_temp_png(after_pil, prefix="after")
-        else:
+        elif ma_active:
             # -------------------------------------------------------------
             # 3D Camera Angle (Beta): MiniMax-H3 Native 360° / Qwen2.1 & FLUX3 ±45° 50%-Step Pan-Outpaint
             # -------------------------------------------------------------

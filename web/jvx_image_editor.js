@@ -58,6 +58,7 @@ const BLEND_MODES = [
 
 const ASPECT_PRESETS = [
     ["1:1", 1, 1],
+    ["2:1", 2, 1],
     ["16:9", 16, 9],
     ["9:16", 9, 16],
     ["4:3", 4, 3],
@@ -200,6 +201,7 @@ const BACKEND_PROFILES = {
         minElevation: -60,
         maxElevation: 90,
         angleMode: "none",
+        supportsCharSheet: false,
     },
     canvas_only: {
         id: "canvas_only",
@@ -2336,6 +2338,10 @@ function defaultState() {
             translateToEn: false,
             preserveUnmasked: "auto",
             maskFeather: 8,
+            charSheetMode: "off",
+            charSheetBg: "white",
+            charSheetMagicPrompt: true,
+            charSheetDirectJson: true,
         },
         sampler: {
             steps: 8,
@@ -2367,6 +2373,7 @@ function defaultState() {
         },
         faceDetailer: {
             mode: "auto",
+            steps: 0,
             denoise: 0.45,
             maxFacePct: 18,
             maxFaces: 4,
@@ -2425,7 +2432,15 @@ function normalizeState(raw) {
         })) : [],
         bboxes: Array.isArray(raw.bboxes) ? raw.bboxes.map((b) => ({ ...b })) : [],
         stackOrder: Array.isArray(raw.stackOrder) ? raw.stackOrder.map((id) => String(id)) : [],
-        prompt: { ...def.prompt, ...(raw.prompt || {}) },
+        prompt: (() => {
+            const p = { ...def.prompt, ...(raw.prompt || {}) };
+            if (p.charSheetMode === "4col") p.charSheetMode = "4shot";
+            else if (p.charSheetMode !== "4shot" && p.charSheetMode !== "1pass") p.charSheetMode = "off";
+            p.charSheetBg = ["white", "light_gray", "neutral"].includes(p.charSheetBg) ? p.charSheetBg : "white";
+            p.charSheetMagicPrompt = p.charSheetMagicPrompt !== false;
+            p.charSheetDirectJson = p.charSheetDirectJson !== false;
+            return p;
+        })(),
         sampler: mergedSampler,
         draft: mergedDraft,
         backendSettings: (() => {
@@ -2471,6 +2486,7 @@ function normalizeState(raw) {
             const mode = fc.mode === "off" ? "off" : "auto";
             return {
                 mode,
+                steps: clamp(Math.round(Number(fc.steps ?? 0)), 0, 60),
                 denoise: Number(clamp(Number(fc.denoise ?? 0.45), 0.10, 1.00).toFixed(2)),
                 maxFacePct: clamp(Math.round(Number(fc.maxFacePct ?? 18)), 5, 65),
                 maxFaces: clamp(Math.round(Number(fc.maxFaces ?? 4)), 1, 8),
@@ -3507,6 +3523,9 @@ function attachImageEditorUI(node) {
         if (state.multiAngle && Math.abs(Number(state.multiAngle.azimuth || 0)) > maxAz) {
             state.multiAngle.azimuth = clamp(Math.round(Number(state.multiAngle.azimuth || 0)), -maxAz, maxAz);
         }
+        if (prof.supportsCharSheet === false && state.prompt && state.prompt.charSheetMode && state.prompt.charSheetMode !== "off") {
+            state.prompt.charSheetMode = "off";
+        }
         if (!isAngleSupportedByBackend()) {
             if (state.multiAngle && state.multiAngle.enabled) {
                 state.multiAngle.enabled = false;
@@ -3880,7 +3899,7 @@ function attachImageEditorUI(node) {
                 sb.type = "button";
                 sb.className = "jvx-ie-btn" + (sIdx === activeCompareShotIdx ? " active" : "");
                 sb.style.cssText = "padding:1px 5px;font-size:9.5px;";
-                sb.textContent = `#${sIdx + 1}`;
+                sb.textContent = sh.shortLabel || `#${sIdx + 1}`;
                 sb.title = sh.label || `Shot #${sIdx + 1}`;
                 sb.addEventListener("click", () => {
                     activeCompareShotIdx = sIdx;
@@ -7989,9 +8008,14 @@ function attachImageEditorUI(node) {
         posTa.className = "jvx-ie-textarea" + (promptInLinked ? " linked-disabled" : "");
         posTa.style.minHeight = "76px";
         posTa.disabled = promptInLinked;
+        const csSupported = _bp.supportsCharSheet !== false;
+        const isCs4 = csSupported && (state.prompt.charSheetMode === "4shot" || state.prompt.charSheetMode === "1pass");
+        const isCs4Shot = csSupported && state.prompt.charSheetMode === "4shot";
         posTa.placeholder = promptInLinked
             ? "Overridden by connected prompt_in..."
-            : "Describe global edits... (use <image1>, <image2> for multi-image refs)";
+            : (isCs4
+                ? "Optional: extra character, outfit, expression, or style notes (4-col layout is applied automatically)..."
+                : "Describe global edits... (use <image1>, <image2> for multi-image refs)");
         posTa.value = state.prompt.positive || "";
         posTa.addEventListener("input", () => {
             if (posTa.disabled) return;
@@ -8010,7 +8034,178 @@ function attachImageEditorUI(node) {
             state.prompt.negative = negTa.value;
             persistState();
         });
-        pSec.append(pTitle, posTa, negLb, negTa);
+        // 4-Column Character Sheet Optimizer (Option 2: 4-Shot Stitch / Option 1: 1-Pass Prompt)
+        const csBar = document.createElement("div");
+        csBar.className = "jvx-ie-row";
+        csBar.style.cssText = "flex-wrap:wrap;gap:4px;align-items:center;";
+        const csBtn = document.createElement("button");
+        csBtn.type = "button";
+        csBtn.className = "jvx-ie-btn" + (isCs4 ? " active" : "");
+        csBtn.style.cssText = "padding:2px 7px;font-size:10px;";
+        csBtn.disabled = !csSupported;
+        csBtn.textContent = isCs4 ? (isCs4Shot ? "🧍 4-Shot Sheet: ON" : "🧍 4-Col 1-Pass: ON") : "🧍 4-Col Sheet";
+        csBtn.title = csSupported
+            ? "4-Column Character Sheet [1: Face Close-up | 2: Front Full | 3: Side Full | 4: Back Full]. Defaults to 4-Shot Individual Generation + Auto Stitch for maximum character likeness."
+            : `4-Column Character Sheet is not supported by ${_bp.short}`;
+        csBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        csBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!csSupported) return;
+            pushUndo();
+            const nextOn = !isCs4;
+            state.prompt.charSheetMode = nextOn ? "4shot" : "off";
+            if (nextOn) {
+                const { w: cwCur, h: chCur } = getCanvasDims();
+                if (cwCur / Math.max(1, chCur) < 1.55) {
+                    const m = getCanvasMultiple();
+                    state.canvas.width = snapDim(2048, m);
+                    state.canvas.height = snapDim(768, m);
+                    statusEl.textContent = `4-Shot Sheet ON — canvas resized to ${state.canvas.width}×${state.canvas.height} (8:3)`;
+                    renderCanvas();
+                } else {
+                    statusEl.textContent = "4-Shot Character Sheet ON (1: Face | 2: Front | 3: Side | 4: Back)";
+                }
+            } else {
+                statusEl.textContent = "4-Col Character Sheet OFF";
+            }
+            persistState();
+            renderSidebar(false);
+        });
+        const csHintMini = document.createElement("span");
+        csHintMini.style.cssText = `font-size:9.5px;color:${csSupported ? "#64748b" : "#475569"};`;
+        csHintMini.textContent = !csSupported
+            ? `Unavailable on ${_bp.short}`
+            : (isCs4 ? (isCs4Shot ? "4-Shot Stitch • Snapback OFF" : "1-Pass • Snapback OFF") : "Preset: Face | Front | Side | Back");
+        csBar.append(csBtn, csHintMini);
+        pSec.append(pTitle, posTa, csBar);
+
+        if (isCs4) {
+            const csBox = document.createElement("div");
+            csBox.style.cssText = "background:#12161e;border:1px solid #263042;border-radius:5px;padding:5px 6px;display:flex;flex-direction:column;gap:4px;";
+            csBox.addEventListener("pointerdown", (e) => e.stopPropagation());
+            csBox.addEventListener("mousedown", (e) => e.stopPropagation());
+
+            const csOrder = document.createElement("div");
+            csOrder.style.cssText = "font-size:9.5px;font-weight:600;color:#7dd3fc;letter-spacing:0.01em;";
+            csOrder.textContent = "1: Face Close-up  |  2: Front  |  3: Side  |  4: Back";
+            csBox.append(csOrder);
+
+            const csModeSel = document.createElement("select");
+            csModeSel.className = "jvx-ie-select";
+            csModeSel.style.fontSize = "10px";
+            for (const [mv, ml] of [
+                ["4shot", "Mode: 4-Shot Stitch (High Likeness ★)"],
+                ["1pass", "Mode: 1-Pass Prompt (Fast)"],
+            ]) {
+                const o = document.createElement("option");
+                o.value = mv;
+                o.textContent = ml;
+                if (state.prompt.charSheetMode === mv) o.selected = true;
+                csModeSel.append(o);
+            }
+            csModeSel.addEventListener("change", () => {
+                state.prompt.charSheetMode = csModeSel.value;
+                persistState();
+                renderSidebar(false);
+            });
+            csBox.append(csModeSel);
+
+            const csRow = document.createElement("div");
+            csRow.style.cssText = "display:grid;grid-template-columns:1fr auto auto auto;gap:4px;align-items:center;";
+            const csBgSel = document.createElement("select");
+            csBgSel.className = "jvx-ie-select";
+            csBgSel.style.fontSize = "10px";
+            for (const [bv, bl] of [
+                ["white", "BG: White"],
+                ["light_gray", "BG: Gray"],
+                ["neutral", "BG: Neutral"],
+            ]) {
+                const o = document.createElement("option");
+                o.value = bv;
+                o.textContent = bl;
+                if ((state.prompt.charSheetBg || "white") === bv) o.selected = true;
+                csBgSel.append(o);
+            }
+            csBgSel.addEventListener("change", () => {
+                state.prompt.charSheetBg = csBgSel.value;
+                persistState();
+            });
+
+            const mkCsSizeBtn = (lbl, tw, th) => {
+                const b = document.createElement("button");
+                b.type = "button";
+                b.className = "jvx-ie-btn";
+                b.style.cssText = "padding:2px 5px;font-size:9.5px;font-variant-numeric:tabular-nums;";
+                const m = getCanvasMultiple();
+                const sw = snapDim(tw, m);
+                const sh = snapDim(th, m);
+                b.textContent = lbl;
+                b.title = `Set canvas to ${sw}×${sh} (${lbl})`;
+                b.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    pushUndo();
+                    state.canvas.width = sw;
+                    state.canvas.height = sh;
+                    statusEl.textContent = `Canvas set to ${sw}×${sh} (${lbl})`;
+                    persistState();
+                    renderSidebar(false);
+                    renderCanvas();
+                });
+                return b;
+            };
+            csRow.append(csBgSel, mkCsSizeBtn("8:3", 2048, 768), mkCsSizeBtn("2:1", 1536, 768), mkCsSizeBtn("16:9", 1536, 864));
+            csBox.append(csRow);
+
+            const mpRow = document.createElement("label");
+            mpRow.className = "jvx-ie-row";
+            mpRow.style.cssText = "cursor:pointer;font-size:9.5px;gap:5px;";
+            const mpChk = document.createElement("input");
+            mpChk.type = "checkbox";
+            if (isCs4Shot) {
+                mpChk.checked = state.prompt.charSheetMagicPrompt !== false;
+                mpChk.addEventListener("change", () => {
+                    state.prompt.charSheetMagicPrompt = mpChk.checked;
+                    persistState();
+                });
+                const mpTxt = document.createElement("span");
+                mpTxt.textContent = _bp.id === "ideogram_46"
+                    ? "Use MagicPrompt for Likeness (Recommended)"
+                    : "Use MagicPrompt for Likeness (Ideogram 4.6)";
+                mpRow.title = "In 4-Shot mode, Python handles the 4-column layout directly so Ideogram MagicPrompt can read exact face/hair/outfit details from your reference image to preserve likeness";
+                mpRow.append(mpChk, mpTxt);
+            } else {
+                mpChk.checked = state.prompt.charSheetDirectJson !== false;
+                mpChk.addEventListener("change", () => {
+                    state.prompt.charSheetDirectJson = mpChk.checked;
+                    persistState();
+                });
+                const mpTxt = document.createElement("span");
+                mpTxt.textContent = _bp.id === "ideogram_46"
+                    ? "Direct JSON / Bypass MagicPrompt (Recommended)"
+                    : "Direct JSON / Bypass MagicPrompt (Ideogram 4.6)";
+                mpRow.title = "In 1-Pass mode, sends official Ideogram 4.6 instruction_caption JSON directly so column order and rear view facing stay locked";
+                mpRow.append(mpChk, mpTxt);
+            }
+            csBox.append(mpRow);
+
+            if (isCs4Shot) {
+                const csNote = document.createElement("div");
+                csNote.style.cssText = "font-size:9px;color:#94a3b8;line-height:1.3;";
+                csNote.textContent = "Generates 4 portrait panels (Front → Face → Side → Back; ~2 MP on MiniMax H3, ~1 MP + MagicPrompt JSON guard on Ideogram 4.6), aligns height & floor baseline, equalizes studio BG, and exposes 5 tabs in Compare.";
+                csBox.append(csNote);
+            }
+
+            const { w: curCsW, h: curCsH } = getCanvasDims();
+            if (curCsW / Math.max(1, curCsH) < 1.50) {
+                const warnEl = document.createElement("div");
+                warnEl.style.cssText = "font-size:9.5px;color:#fbbf24;font-variant-numeric:tabular-nums;";
+                warnEl.textContent = `⚠ Wide canvas recommended (8:3 / 2:1 / 16:9) — current ${curCsW}×${curCsH}`;
+                csBox.append(warnEl);
+            }
+            pSec.append(csBox);
+        }
+
+        pSec.append(negLb, negTa);
         panePrompts.append(pSec);
 
         // BBox & Regional Options
@@ -8587,8 +8782,9 @@ function attachImageEditorUI(node) {
 
         // Automatic Face Detailer (Post-Process)
         if (!state.faceDetailer || typeof state.faceDetailer !== "object") {
-            state.faceDetailer = { mode: "auto", denoise: 0.45, maxFacePct: 18, maxFaces: 4, useBBoxRef: true };
+            state.faceDetailer = { mode: "auto", steps: 0, denoise: 0.45, maxFacePct: 18, maxFaces: 4, useBBoxRef: true };
         }
+        if (state.faceDetailer.steps == null) state.faceDetailer.steps = 0;
         if (state.faceDetailer.denoise == null) state.faceDetailer.denoise = 0.45;
         const fd = state.faceDetailer;
         const fdSec = document.createElement("div");
@@ -8623,9 +8819,13 @@ function attachImageEditorUI(node) {
         fdSec.append(fdModeField);
 
         if (fd.mode !== "off") {
+            const fdAutoSteps = activeProf.id === "minimax_h3"
+                ? 6
+                : Math.max(1, Math.round(Number(state.sampler?.steps ?? activeProf.steps ?? 8) * 0.5));
             const fdGrid = document.createElement("div");
             fdGrid.className = "jvx-ie-grid2";
             fdGrid.append(
+                mkSNum(fd, "steps", `Steps (0=Auto:${fdAutoSteps})`, 1, 0, 60, null, 0),
                 mkSNum(fd, "denoise", "Denoise", 0.05, 0.10, 1.00, null, 2),
                 mkSNum(fd, "maxFacePct", "Trigger < (%)", 1, 5, 65, null, 0),
                 mkSNum(fd, "maxFaces", "Max Faces", 1, 1, 8, null, 0),

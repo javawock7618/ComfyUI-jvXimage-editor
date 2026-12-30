@@ -51,6 +51,7 @@ class BackendCapabilities:
     use_crop_edit_for_bboxes: bool = False
     use_json_bbox_prompt: bool = False
     supports_camera_angle: bool = True
+    supports_char_sheet: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)

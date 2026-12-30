@@ -3,6 +3,7 @@ import inspect
 import json
 import math
 import re
+import unicodedata
 
 import cv2
 import numpy as np
@@ -3411,3 +3412,806 @@ def build_edit_cluster_prompt(
 
     prompt = " ".join(clauses)
     return rel_bboxes, extra_imgs, prompt.strip()
+
+
+# ---------------------------------------------------------------------------
+# 4-Column Character Sheet Optimizer (1-Pass: Face Close-up | Front | Side | Back)
+# ---------------------------------------------------------------------------
+CHAR_SHEET_BG_COLOR_MAP = {
+    "white": (255, 255, 255),
+    "light_gray": (229, 231, 235),
+    "neutral": (212, 212, 216),
+}
+
+_CHAR_SHEET_BG_DESC_MAP = {
+    "white": "a clean solid pure white studio background (#FFFFFF)",
+    "light_gray": "a clean solid light neutral gray studio background",
+    "neutral": "a clean flat seamless neutral studio backdrop",
+}
+
+_CHAR_SHEET_KW_RE = re.compile(
+    r"(?i)(?:character\s*sheet|model\s*sheet|reference\s*sheet|turnaround(?:\s*sheet)?|"
+    r"キャラ(?:クター)?シート|設定画|四面図|4面図|ターンアラウンド)"
+)
+_CHAR_SHEET_4COL_RE = re.compile(
+    r"(?i)(?:\b4\s*[- ]?\s*(?:col(?:umn)?s?|panels?|views?)\b|"
+    r"\bfour\s*[- ]?\s*(?:col(?:umn)?s?|panels?|views?)\b|"
+    r"4\s*(?:列|パネル|分割|面|コマ))"
+)
+_CS_VIEW_FACE_RE = re.compile(r"(?i)(?:close[- ]?up|headshot|portrait|face\s*close|顔|クローズアップ|アップ)")
+_CS_VIEW_FRONT_RE = re.compile(r"(?i)(?:front(?:\s*view|\s*full)?|正面)")
+_CS_VIEW_SIDE_RE = re.compile(r"(?i)(?:side(?:\s*view|\s*profile|\s*full)?|profile|横(?:向き|顔)?|サイド)")
+_CS_VIEW_BACK_RE = re.compile(r"(?i)(?:back(?:\s*view|\s*full)?|rear(?:\s*view|\s*full)?|後ろ|背面|バック)")
+
+_CS_BOILERPLATE_CLAUSE_PATTERNS = (
+    re.compile(
+        r"(?i)^(?:please\s+)?(?:create|make|generate|draw|render|turn(?:\s+this|\s+it|\s+image\s*1)?\s+into)\s+(?:a\s+)?(?:4[- ]?(?:col(?:umn)?|panel|view)\s+)?(?:character|model|reference|turnaround)\s*sheet\.?$"
+    ),
+    re.compile(r"(?i)^(?:4[- ]?(?:col(?:umn)?|panel|view)\s+)?(?:character|model|reference|turnaround)\s*sheet\.?$"),
+    re.compile(r"^(?:キャラクター|キャラ)?シート(?:作成|生成|化|にして|を作って)?[。.!！]*$"),
+    re.compile(r"^(?:四面図|4面図|ターンアラウンド(?:シート)?)(?:作成|生成|化)?[。.!！]*$"),
+    re.compile(r"^(?:4|４)\s*(?:列|パネル|分割|面|コマ)[。.!！]*$"),
+    re.compile(r"^(?:[1-4１-４])\s*[:：\.．\)\]、\s]+(?:顔の?)?(?:クローズアップ|アップ|フェイス|正面|フロント|横|サイド|側面|後ろ|背面|バック|フル(?:ショット|ボディ)?|全身).*$"),
+    re.compile(r"(?i)^(?:[1-4]|col(?:umn)?\s*[1-4]|panel\s*[1-4])\s*[:\.\)\-]\s*(?:face|close[- ]?up|front|side|profile|back|rear)\b.*$"),
+)
+
+
+def detect_4col_char_sheet_request(text: str) -> bool:
+    """Detect whether a Global Prompt explicitly asks for a 4-column character sheet
+    (Face Close-up | Front Full | Side Full | Back Full)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    norm = unicodedata.normalize("NFKC", raw)
+    has_4col = bool(_CHAR_SHEET_4COL_RE.search(norm))
+    has_all_4_views = (
+        bool(_CS_VIEW_FACE_RE.search(norm))
+        and bool(_CS_VIEW_FRONT_RE.search(norm))
+        and bool(_CS_VIEW_SIDE_RE.search(norm))
+        and bool(_CS_VIEW_BACK_RE.search(norm))
+    )
+    if _CHAR_SHEET_KW_RE.search(norm) and (has_4col or has_all_4_views):
+        return True
+    if has_4col and has_all_4_views:
+        return True
+    return False
+
+
+def _strip_4col_sheet_boilerplate(text: str) -> str:
+    """Remove redundant 4-column sheet layout enumerations from user Global Prompt
+    while keeping genuine character / outfit / expression / style details."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    norm = unicodedata.normalize("NFKC", raw)
+    # Split on Japanese/ASCII sentence boundaries, line breaks, and list commas ("、" / "," before numbered items)
+    chunks = [
+        c.strip(" ,、。　\t")
+        for c in re.split(
+            r"(?:(?<=[.!?])\s+|(?<=[。！？\n])\s*|[、,]\s*(?=[1-4]\s*[:：\.\)])|\n+)",
+            norm,
+        )
+        if c and c.strip(" ,、。　\t")
+    ]
+    kept = []
+    for ch in chunks:
+        if any(rx.search(ch) for rx in _CS_BOILERPLATE_CLAUSE_PATTERNS):
+            continue
+        # Remove inline trailing "4列 ..." listing if appended after a character description in the same clause
+        ch2 = re.sub(
+            r"(?:[,、\s]+(?:4\s*(?:列|パネル|分割|面)|(?:character|model|turnaround)\s*sheet).*)$",
+            "",
+            ch,
+            flags=re.IGNORECASE,
+        ).strip(" ,、。　\t")
+        if not ch2:
+            continue
+        if any(rx.search(ch2) for rx in _CS_BOILERPLATE_CLAUSE_PATTERNS):
+            continue
+        kept.append(ch2)
+    return " ".join(kept).strip()
+
+
+def build_4col_char_sheet_prompt(
+    primary_tag: str = "image 1",
+    is_t2i: bool = False,
+    extra_prompt: str = "",
+    bg_style: str = "white",
+    use_ideogram_json: bool = False,
+    translate_to_en: bool = False,
+    use_minimax_h3_format: bool = False,
+) -> str:
+    """Build a strict, single-row 4-column character turnaround sheet prompt:
+      Col 1 (far left):     Front-facing face & head close-up portrait
+      Col 2 (center-left):  Full-body front view (head to toe)
+      Col 3 (center-right): Full-body strict 90-degree side profile view (head to toe)
+      Col 4 (far right):    Full-body straight back / rear view (head to toe, not looking back)
+
+    When `use_ideogram_json=True` and `is_t2i=False`, outputs Ideogram 4.6 dev's official
+    5-field `instruction_caption` JSON (automatically bypassing MagicPrompt so column order,
+    rear-view facing, and clean borderless layout are strictly preserved)."""
+    bg_key = str(bg_style or "white").strip().lower()
+    if bg_key not in _CHAR_SHEET_BG_DESC_MAP:
+        bg_key = "white"
+    bg_desc = _CHAR_SHEET_BG_DESC_MAP[bg_key]
+
+    cleaned_extra = _strip_4col_sheet_boilerplate(extra_prompt)
+    if cleaned_extra and (translate_to_en or contains_non_ascii(cleaned_extra)):
+        cleaned_extra = translate_to_english(cleaned_extra)
+    cleaned_extra = cleaned_extra.strip()
+
+    if is_t2i:
+        subj_phrase = f"the character ({cleaned_extra})" if cleaned_extra else "one single original character"
+        return (
+            f"A clean horizontal 4-column character turnaround reference sheet of {subj_phrase} "
+            f"arranged in a single row from left to right on {bg_desc}, with four evenly spaced vertical columns side by side "
+            f"(strictly 1 horizontal row of 4 columns, never a 2x2 grid, no borders, no dividing lines, no text, no numbers, no labels, no watermarks). "
+            f"Column 1 (far left): a tightly framed front-facing close-up portrait of the character's face, head, and upper shoulders with a calm neutral expression looking directly at the camera. "
+            f"Column 2 (center-left): a full-body front view standing straight facing forward toward the camera from head to toe in a relaxed neutral A-pose with full shoes and feet completely visible. "
+            f"Column 3 (center-right): a full-body strict 90-degree side profile view facing right from head to toe, showing the exact side silhouette of the hair, face profile, torso, clothing, legs, and shoes. "
+            f"Column 4 (far right): a full-body straight back view standing completely facing away from the camera from head to toe, showing only the back of the head, back of the hairstyle, back of the outfit, and heels of the shoes, with the head facing strictly straight away and never turning back toward the camera. "
+            f"Columns 2, 3, and 4 depict the exact same character at identical height and proportions aligned along one level head-top line and one level horizontal ground plane, with identical facial features, hair, outfit details, colors, textures, and footwear across all 4 columns and soft even studio lighting."
+        )
+
+    extra_clause = f" Additional character/style notes: {cleaned_extra.rstrip('.')}." if cleaned_extra else ""
+    col_layout_desc = (
+        f"Arrange strictly 4 evenly spaced vertical columns side by side in ONE single horizontal row from left to right on {bg_desc} "
+        f"(never a 2x2 grid, zero overlapping, no panel borders, no dividing lines, no text, no numbers, no labels, no captions, no watermarks). "
+        f"Column 1 (far left): a tightly framed front-facing close-up portrait of the face, head, and upper shoulders of the character from {primary_tag}, calm neutral expression looking straight at the camera. "
+        f"Column 2 (center-left): a full-body front view of the exact same character standing straight facing forward toward the camera from head to toe in a relaxed neutral standing pose (arms slightly relaxed away from the torso), full head and shoes completely visible inside the frame. "
+        f"Column 3 (center-right): a full-body strict 90-degree side profile view of the exact same character turned completely sideways facing right from head to toe, showing the pure side silhouette of hair, face profile, torso, clothing, legs, and shoes. "
+        f"Column 4 (far right): a full-body straight rear/back view of the exact same character standing completely facing away from the camera from head to toe, showing only the back of the head, back of the hairstyle, back of the outfit, back of the legs, and heels of the shoes — head facing strictly straight away, never looking back over the shoulder. "
+        f"Columns 2, 3, and 4 share the exact same character height, head size, proportions, head-top line, and level horizontal floor baseline with consistent soft even studio lighting across all 4 columns.{extra_clause}"
+    )
+
+    if use_ideogram_json:
+        # Official Ideogram 4.6 dev 5-field instruction_caption JSON (strict key order, bypasses MagicPrompt)
+        extra_keep = f" Incorporate these details consistently across all 4 columns: {cleaned_extra.rstrip('.')}." if cleaned_extra else ""
+        payload = {
+            "instruction_caption": {
+                "high_level_instruction": (
+                    f"Turn the single character from {primary_tag} into a clean, horizontal 4-column character turnaround reference sheet "
+                    f"on {bg_desc}, showing from left to right: 1) face close-up portrait, 2) full-body front view, "
+                    f"3) full-body 90-degree side profile view, and 4) full-body straight back view."
+                ),
+                "content_change_instructions": [
+                    {
+                        "type": "scene_modify",
+                        "desc": col_layout_desc,
+                    }
+                ],
+                "content_that_stay_the_same": [
+                    {
+                        "type": "character_reference:character_same",
+                        "desc": (
+                            f"The exact single character identity, age, facial features, eyes, skin tone, hair color, hairstyle, "
+                            f"body proportions, outfit design, colors, textures, accessories, and footwear from {primary_tag}, "
+                            f"kept completely identical across all 4 columns.{extra_keep}"
+                        ),
+                    }
+                ],
+                "style_change_instructions": [
+                    {
+                        "type": "composition_change",
+                        "desc": (
+                            f"Discard the original single-frame composition, framing, pose, and background of {primary_tag}; "
+                            f"replace with one clean single-row 4-column character reference sheet on {bg_desc} with no borders or labels."
+                        ),
+                    }
+                ],
+                "style_that_stay_the_same": [
+                    {
+                        "type": "style_reference",
+                        "desc": (
+                            f"The exact visual style, rendering medium, level of detail, linework or photographic realism, "
+                            f"and natural color palette of {primary_tag}, rendered under soft even neutral studio lighting."
+                        ),
+                    }
+                ],
+            }
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    if use_minimax_h3_format and (not is_t2i):
+        extra_h3_1p = f" Additional notes: {cleaned_extra.rstrip('.')}." if cleaned_extra else ""
+        return (
+            f"The character and complete outfit in <image1> is <Subject 1>. "
+            f"The visual rendering style of <image1> is <Subject 2>. "
+            f"The target image is a clean horizontal 4-column character turnaround reference sheet of <Subject 1> on {bg_desc}. "
+            f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. "
+            f"Arrange strictly 4 evenly spaced vertical columns side by side in ONE single horizontal row from left to right on {bg_desc} "
+            f"(never a 2x2 grid, zero overlapping, no panel borders, no dividing lines, no text, no numbers, no labels, no watermarks). "
+            f"Column 1 (far left): tightly framed front-facing close-up portrait of <Subject 1>'s face, head, and upper shoulders. "
+            f"Column 2 (center-left): full-body front view of <Subject 1> standing straight facing forward from head to toe. "
+            f"Column 3 (center-right): full-body strict 90-degree side profile view of <Subject 1> facing right from head to toe. "
+            f"Column 4 (far right): full-body straight back view of <Subject 1> facing strictly away from the camera from head to toe (head never turning back). "
+            f"Columns 2, 3, and 4 share identical height, proportions, head-top line, and level horizontal floor baseline under soft even studio lighting.{extra_h3_1p}"
+        )
+
+    return (
+        f"Create a clean horizontal 4-column character turnaround reference sheet of the exact character from {primary_tag}. "
+        + col_layout_desc
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4-Shot Individual Generation -> Auto 4-Column Sheet Stitch (Option 2)
+# ---------------------------------------------------------------------------
+def compute_4col_panel_dims(
+    target_w: int,
+    target_h: int,
+    eff_mult: int = 32,
+    is_draft: bool = False,
+    draft_scale: float = 0.25,
+    min_draft_side: int = 256,
+    min_crop_long: int = 1024,
+    backend_id: str = "",
+) -> tuple:
+    """Compute natural portrait (panel_w, panel_h) for individual 4-shot character sheet panels.
+    - MiniMax-H3-Image: Full targets ~2.0 MP with short_edge >= 1024px (e.g. 1152x1728 on 8:3);
+      Draft keeps short_edge >= 512px to prevent identity collapse.
+    - Ideogram 4.6 dev: Full targets ~1.04 MP (832x1248 on 8:3, 704x1248 on 2:1/16:9), matching
+      the model's ~896x1344 portrait sweet spot instead of cramped 672x1024; Draft >= 256px.
+    - Other backends keep the proven ~1024px long-edge sizing."""
+    tw = max(64, int(target_w))
+    th = max(64, int(target_h))
+    col_ar = (float(tw) / 4.0) / float(th)
+    panel_ar = max(0.56, min(0.80, col_ar))
+    bk = str(backend_id or "").strip().lower()
+
+    mult = max(8, int(eff_mult or 8))
+    if bk == "minimax_h3":
+        h3_mult = max(mult, 32)
+        if is_draft:
+            min_side = max(512, int(min_draft_side or 256))
+            ideal_w = float(min_side)
+            ideal_h = ideal_w / panel_ar
+            pw = snap_dim(int(round(ideal_w)), h3_mult, 512, 2048)
+            ph = snap_dim(int(round(ideal_h)), h3_mult, 512, 2048)
+            return int(pw), int(ph)
+        target_area = 2_000_000.0
+        ideal_w = max(1024.0, math.sqrt(target_area * panel_ar))
+        ideal_h = ideal_w / panel_ar
+        pw = snap_dim(int(round(ideal_w)), h3_mult, 1024, 2048)
+        ph = snap_dim(int(round(ideal_h)), h3_mult, 1024, 2048)
+        return int(pw), int(ph)
+
+    if bk == "ideogram_46" and (not is_draft):
+        id_mult = max(mult, 32)
+        ph = snap_dim(1248, id_mult, 512, 2048)
+        pw = snap_dim(int(round(float(ph) * panel_ar)), id_mult, 512, 2048)
+        return int(pw), int(ph)
+
+    if is_draft:
+        d_mult = max(mult, 16)
+        min_side = max(128, int(min_draft_side or 128))
+        sc = max(0.25, min(1.0, float(draft_scale or 0.25)))
+        base_long = max(float(min_side) / max(0.5, panel_ar), 1024.0 * sc)
+        ideal_h = base_long
+        ideal_w = ideal_h * panel_ar
+        if min(ideal_w, ideal_h) < float(min_side):
+            up = float(min_side) / max(1.0, min(ideal_w, ideal_h))
+            ideal_w *= up
+            ideal_h *= up
+        pw = snap_dim(int(round(ideal_w)), d_mult, min_side, 2048)
+        ph = snap_dim(int(round(ideal_h)), d_mult, min_side, 2048)
+        return int(pw), int(ph)
+
+    long_edge = max(896, min(1024, int(min_crop_long or 1024)))
+    ph = snap_dim(long_edge, mult, 256, 2048)
+    pw = snap_dim(int(round(float(ph) * panel_ar)), mult, 256, 2048)
+    return int(pw), int(ph)
+
+
+def prepare_studio_ref_pil(
+    ref_pil: Image.Image,
+    target_w: int,
+    target_h: int,
+    bg_rgb: tuple = (255, 255, 255),
+) -> Image.Image:
+    """Fit a character reference onto an exact (target_w, target_h) studio canvas preserving
+    aspect ratio (zero stretching/squishing in ReferenceLatent encoders like Ideogram 4.6).
+    If the image has meaningful transparency margins, tightly crops to the alpha subject first."""
+    tw = max(64, int(target_w))
+    th = max(64, int(target_h))
+    bg = (int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2]))
+
+    rgba = ref_pil.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint8)
+    alpha = arr[:, :, 3]
+    if alpha.size > 0 and int(alpha.min()) < 245:
+        ys, xs = np.where(alpha > 16)
+        if xs.size > 16 and ys.size > 16:
+            h0, w0 = alpha.shape[:2]
+            bx1, bx2 = int(xs.min()), int(xs.max()) + 1
+            by1, by2 = int(ys.min()), int(ys.max()) + 1
+            bw_a = bx2 - bx1
+            bh_a = by2 - by1
+            if (bw_a * bh_a) < (w0 * h0 * 0.92):
+                pad = max(8, int(round(max(bw_a, bh_a) * 0.05)))
+                cx1 = max(0, bx1 - pad)
+                cy1 = max(0, by1 - pad)
+                cx2 = min(w0, bx2 + pad)
+                cy2 = min(h0, by2 + pad)
+                rgba = rgba.crop((cx1, cy1, cx2, cy2))
+
+    # Composite alpha cleanly onto solid studio backdrop
+    flat_bg = Image.new("RGBA", rgba.size, (bg[0], bg[1], bg[2], 255))
+    flat_rgb = Image.alpha_composite(flat_bg, rgba).convert("RGB")
+
+    rw0, rh0 = flat_rgb.size
+    fit = min(float(tw) / float(max(1, rw0)), float(th) / float(max(1, rh0)))
+    nw = max(1, int(round(float(rw0) * fit)))
+    nh = max(1, int(round(float(rh0) * fit)))
+    resized = flat_rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGB", (tw, th), bg)
+    canvas.paste(resized, ((tw - nw) // 2, (th - nh) // 2))
+    return canvas
+
+
+def prepare_h3_clean_ref_pil(
+    ref_pil: Image.Image,
+    bg_rgb: tuple = (255, 255, 255),
+    max_short_edge: int = 2048,
+) -> Image.Image:
+    """Prepare a character reference for MiniMax-H3-Image preserving its full native resolution
+    and exact aspect ratio (ZERO artificial side/top letterbox padding and ZERO pre-downscaling
+    below 2048px short edge). Transparent RGBA margins are tightly trimmed and alpha-composited
+    cleanly onto `bg_rgb`."""
+    bg = (int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2]))
+    rgba = ref_pil.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint8)
+    alpha = arr[:, :, 3]
+    if alpha.size > 0 and int(alpha.min()) < 245:
+        ys, xs = np.where(alpha > 16)
+        if xs.size > 16 and ys.size > 16:
+            h0, w0 = alpha.shape[:2]
+            bx1, bx2 = int(xs.min()), int(xs.max()) + 1
+            by1, by2 = int(ys.min()), int(ys.max()) + 1
+            bw_a = bx2 - bx1
+            bh_a = by2 - by1
+            if (bw_a * bh_a) < (w0 * h0 * 0.92):
+                pad = max(8, int(round(max(bw_a, bh_a) * 0.05)))
+                cx1 = max(0, bx1 - pad)
+                cy1 = max(0, by1 - pad)
+                cx2 = min(w0, bx2 + pad)
+                cy2 = min(h0, by2 + pad)
+                rgba = rgba.crop((cx1, cy1, cx2, cy2))
+
+    flat_bg = Image.new("RGBA", rgba.size, (bg[0], bg[1], bg[2], 255))
+    flat_rgb = Image.alpha_composite(flat_bg, rgba).convert("RGB")
+
+    rw, rh = flat_rgb.size
+    short = min(rw, rh)
+    cap = max(512, int(max_short_edge or 2048))
+    if short > cap:
+        sc = float(cap) / float(max(1, short))
+        nw = max(32, int(round(float(rw) * sc)))
+        nh = max(32, int(round(float(rh) * sc)))
+        flat_rgb = flat_rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+    return flat_rgb
+
+
+def build_4col_shot_prompt(
+    shot_key: str,
+    primary_tag: str = "image 1",
+    secondary_tag: str = "",
+    is_t2i: bool = False,
+    extra_prompt: str = "",
+    bg_style: str = "white",
+    use_ideogram_json: bool = False,
+    translate_to_en: bool = False,
+    use_minimax_h3_format: bool = False,
+) -> str:
+    """Build a crisp, focused single-character prompt for one panel of the 4-Shot Character Sheet:
+      - 'front': Full-body front view (generated first to anchor shoes/lower-body/proportions)
+      - 'face':  Tight front-facing face & shoulders close-up portrait
+      - 'side':  Strict 90-degree side profile full-body view (facing right)
+      - 'back':  Full-body straight back/rear view (head facing straight away, not looking back)"""
+    sk = str(shot_key or "front").strip().lower()
+    bg_key = str(bg_style or "white").strip().lower()
+    if bg_key not in _CHAR_SHEET_BG_DESC_MAP:
+        bg_key = "white"
+    bg_desc = _CHAR_SHEET_BG_DESC_MAP[bg_key]
+
+    cleaned_extra = _strip_4col_sheet_boilerplate(extra_prompt)
+    if cleaned_extra and (translate_to_en or contains_non_ascii(cleaned_extra)):
+        cleaned_extra = translate_to_english(cleaned_extra)
+    cleaned_extra = cleaned_extra.strip().rstrip(".")
+    extra_sfx = f" Additional details: {cleaned_extra}." if cleaned_extra else ""
+
+    has_sec = bool(secondary_tag) and (not is_t2i)
+
+    # T2I Shot 1 (front) has ZERO reference images
+    if is_t2i and sk == "front":
+        subj = cleaned_extra if cleaned_extra else "one single original character"
+        return (
+            f"Full-body front view of {subj}, standing straight facing forward toward the camera from head to toe "
+            f"in a relaxed neutral standing pose (arms slightly away from the torso), entire head, hands, legs, and shoes completely visible "
+            f"with clean headroom and floor margin, on {bg_desc}. Soft even neutral studio lighting, single character only, "
+            f"centered, sharp detail, no text, no borders, no grid, no collage."
+        )
+
+    # Official MiniMax-H3-Image edit format (ComfyUI MiniMaxH3ImageConditioning uses <image1>/<image2>,
+    # <Subject N> + `is fully preserved.` without re-captioning retained clothing parts)
+    if use_minimax_h3_format and (not is_t2i):
+        extra_h3 = f" Additional notes: {cleaned_extra}." if cleaned_extra else ""
+        if sk == "face":
+            return (
+                f"The character and outfit in <image1> is <Subject 1>. "
+                f"The visual rendering style of <image1> is <Subject 2>. "
+                f"The target image is a tightly framed front-facing close-up portrait of <Subject 1>'s face, head, and upper shoulders "
+                f"centered on {bg_desc} with clean headroom around the hair. "
+                f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. "
+                f"Only the camera framing zooms in to a head-and-shoulders close-up portrait and the background changes to {bg_desc} "
+                f"under soft even neutral studio lighting.{extra_h3} Single portrait only, no text, no labels, no borders."
+            )
+        if sk == "front":
+            return (
+                f"The character and complete outfit in <image1> is <Subject 1>. "
+                f"The visual rendering style of <image1> is <Subject 2>. "
+                f"The target image is a full-body front view of <Subject 1> standing straight facing forward toward the camera "
+                f"from head to toe in a relaxed neutral standing pose on {bg_desc}, with full head, hands, legs, and feet completely visible "
+                f"and clean headroom and floor margin. "
+                f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. "
+                f"Only the camera framing shows a full-body front standing view and the background changes to {bg_desc} "
+                f"under soft even neutral studio lighting; do not alter <Subject 1>'s face, hairstyle, or clothing.{extra_h3} "
+                f"Single character only, no text, no labels, no borders."
+            )
+        if sk == "side":
+            if has_sec:
+                return (
+                    f"The character and complete outfit in <image1> is <Subject 1>. "
+                    f"The full-body lower continuation and footwear of <Subject 1> shown in <image2> is <Subject 2>. "
+                    f"The visual rendering style of <image1> is <Subject 3>. "
+                    f"The target image is a strict 90-degree side profile full-body view of <Subject 1> facing right from head to toe, "
+                    f"standing upright in a relaxed neutral standing pose with arms resting down at the side on {bg_desc}, "
+                    f"with clean headroom and floor margin. "
+                    f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. <Subject 3> is fully preserved. "
+                    f"Only the camera rotates 90 degrees to a pure right-facing side profile (not three-quarter or front-facing) "
+                    f"and the background changes to {bg_desc} under soft even neutral studio lighting; do not alter <Subject 1>'s clothing or identity.{extra_h3} "
+                    f"Single character only, no text, no labels, no borders."
+                )
+            return (
+                f"The character and complete outfit in <image1> is <Subject 1>. "
+                f"The visual rendering style of <image1> is <Subject 2>. "
+                f"The target image is a strict 90-degree side profile full-body view of <Subject 1> facing right from head to toe, "
+                f"standing upright in a relaxed neutral standing pose with arms resting down at the side on {bg_desc}, "
+                f"with clean headroom and floor margin. "
+                f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. "
+                f"Only the camera rotates 90 degrees to a pure right-facing side profile (not three-quarter or front-facing) "
+                f"and the background changes to {bg_desc} under soft even neutral studio lighting; do not alter <Subject 1>'s clothing or identity.{extra_h3} "
+                f"Single character only, no text, no labels, no borders."
+            )
+        # back
+        if has_sec:
+            return (
+                f"The character and complete outfit in <image1> is <Subject 1>. "
+                f"The full-body lower continuation and footwear of <Subject 1> shown in <image2> is <Subject 2>. "
+                f"The visual rendering style of <image1> is <Subject 3>. "
+                f"The target image is a full-body straight rear back view of <Subject 1> standing completely facing away from the camera "
+                f"from head to toe in a relaxed neutral standing pose on {bg_desc}, showing only the back of the head and back of the body "
+                f"with the head facing strictly away (never turning back) and clean headroom and floor margin. "
+                f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. <Subject 3> is fully preserved. "
+                f"Only the camera rotates 180 degrees to a straight back view and the background changes to {bg_desc} "
+                f"under soft even neutral studio lighting; do not alter <Subject 1>'s clothing or hairstyle.{extra_h3} "
+                f"Single character only, no text, no labels, no borders."
+            )
+        return (
+            f"The character and complete outfit in <image1> is <Subject 1>. "
+            f"The visual rendering style of <image1> is <Subject 2>. "
+            f"The target image is a full-body straight rear back view of <Subject 1> standing completely facing away from the camera "
+            f"from head to toe in a relaxed neutral standing pose on {bg_desc}, showing only the back of the head and back of the body "
+            f"with the head facing strictly away (never turning back) and clean headroom and floor margin. "
+            f"<Subject 1> is fully preserved. <Subject 2> is fully preserved. "
+            f"Only the camera rotates 180 degrees to a straight back view and the background changes to {bg_desc} "
+            f"under soft even neutral studio lighting; do not alter <Subject 1>'s clothing or hairstyle.{extra_h3} "
+            f"Single character only, no text, no labels, no borders."
+        )
+
+    # Build shot-specific framing & pose instructions
+    if sk == "face":
+        high_level = (
+            f"Create a tightly framed front-facing close-up portrait of the face, head, and upper shoulders "
+            f"of the exact same character from {primary_tag} on {bg_desc}."
+        )
+        desc_plain = (
+            f"Tight front-facing close-up portrait of the face, head, and upper shoulders of the exact same character from {primary_tag}, "
+            f"preserving the exact facial expression and gaze from {primary_tag}, centered with clean headroom on {bg_desc}. "
+            f"Preserve the exact face shape, eyes, eyebrows, nose, lips, expression, skin tone, hair color, bangs, hairstyle, accessories, collar, "
+            f"and rendering style of {primary_tag}.{extra_sfx} Soft even studio lighting, single portrait only, no text, no borders."
+        )
+        keep_desc = (
+            f"The exact character identity, facial features, eyes, expression style, skin tone, hair color, bangs, hairstyle, "
+            f"earrings/accessories, neckline/collar, and rendering style from {primary_tag}."
+            + (f" Consistent details: {cleaned_extra}." if cleaned_extra else "")
+        )
+        comp_desc = (
+            f"Reframe {primary_tag} into a centered front-facing head-and-shoulders close-up portrait on {bg_desc} "
+            f"with soft even studio lighting and clean margin around the hair."
+        )
+    elif sk == "front":
+        high_level = (
+            f"Generate a full-body front view of the exact same character from {primary_tag} standing straight facing forward on {bg_desc}."
+        )
+        desc_plain = (
+            f"Full-body front view of the exact same character from {primary_tag}, standing straight facing forward toward the camera "
+            f"from head to toe in a relaxed neutral standing pose (both arms, wrists, and hands clearly visible resting slightly away from the torso), "
+            f"entire head, hair, outfit, legs, and shoes completely visible with clean margin above the head and below the feet, on {bg_desc}. "
+            f"Preserve the exact face, eyes, hair color, hairstyle, body proportions, outfit design, colors, accessories, "
+            f"and rendering style of {primary_tag}.{extra_sfx} Soft even studio lighting, single character only, no text, no borders."
+        )
+        keep_desc = (
+            f"The exact character identity, face, eyes, skin tone, hair color, hairstyle, body proportions, outfit design, "
+            f"colors, textures, accessories, and rendering style from {primary_tag}."
+            + (f" Consistent details: {cleaned_extra}." if cleaned_extra else "")
+        )
+        comp_desc = (
+            f"Full-body straight-on front standing pose from head to toe (arms slightly relaxed away from torso, shoes fully visible) "
+            f"centered on {bg_desc} with soft even studio lighting."
+        )
+    elif sk == "side":
+        if has_sec:
+            ref_phrase = (
+                f"the exact same character shown in {primary_tag} (original identity, face, hair, colors, and style) "
+                f"and {secondary_tag} (complete full-body outfit, proportions, and footwear)"
+            )
+        else:
+            ref_phrase = f"the exact same character from {primary_tag}"
+        high_level = (
+            f"Rotate the camera 90 degrees to show a strict full-body side profile view facing right of {ref_phrase} on {bg_desc}."
+        )
+        desc_plain = (
+            f"Strict 90-degree side profile full-body view facing right of {ref_phrase}, standing upright from head to toe "
+            f"in a relaxed neutral standing pose with arms, wrists, and hands resting naturally straight down along the side, entire head, nose profile, hair silhouette, "
+            f"outfit, legs, and shoes completely visible with clean headroom and floor margin on {bg_desc}. "
+            f"The head and body face purely sideways to the right in true profile (not three-quarter or front-facing).{extra_sfx} "
+            f"Soft even studio lighting, single character only, no text, no borders."
+        )
+        keep_desc = (
+            f"The exact character identity, hair color, hairstyle, body proportions, outfit design, colors, textures, "
+            f"accessories, and shoes from {primary_tag}"
+            + (f" and {secondary_tag}" if has_sec else "")
+            + "."
+            + (f" Consistent details: {cleaned_extra}." if cleaned_extra else "")
+        )
+        comp_desc = (
+            f"Replace the front-facing pose with a strict 90-degree side profile full-body standing pose facing right from head to toe "
+            f"centered on {bg_desc} with soft even studio lighting."
+        )
+    else:  # "back"
+        if has_sec:
+            ref_phrase = (
+                f"the exact same character shown in {primary_tag} (original hair, outfit design, colors, and style) "
+                f"and {secondary_tag} (complete full-body outfit, skirt/pants, proportions, and footwear)"
+            )
+        else:
+            ref_phrase = f"the exact same character from {primary_tag}"
+        high_level = (
+            f"Rotate the camera 180 degrees to show a straight full-body back/rear view of {ref_phrase} standing facing strictly away from the camera on {bg_desc}."
+        )
+        desc_plain = (
+            f"Full-body straight back/rear view of {ref_phrase}, standing completely facing away from the camera from head to toe "
+            f"in a relaxed neutral standing pose (both arms, wrists, and hands clearly visible slightly away from the torso), entire head, back of the hairstyle, back of the outfit, "
+            f"back of the legs, and heels of the shoes completely visible with clean headroom and floor margin on {bg_desc}. "
+            f"Show only the back of the head and back of the body with the head facing strictly straight away (never turning or looking back toward the camera).{extra_sfx} "
+            f"Soft even studio lighting, single character only, no text, no borders."
+        )
+        keep_desc = (
+            f"The exact character hair color, hairstyle back volume, body proportions, outfit design, colors, textures, "
+            f"accessories, and footwear from {primary_tag}"
+            + (f" and {secondary_tag}" if has_sec else "")
+            + "."
+            + (f" Consistent details: {cleaned_extra}." if cleaned_extra else "")
+        )
+        comp_desc = (
+            f"Discard the front-facing pose and show a straight 180-degree rear/back full-body standing view from head to toe "
+            f"(facing completely away, showing only the back of the head and back of the outfit) centered on {bg_desc} with soft even studio lighting."
+        )
+
+    if use_ideogram_json:
+        payload = {
+            "instruction_caption": {
+                "high_level_instruction": high_level,
+                "content_change_instructions": [
+                    {
+                        "type": "scene_modify" if sk in ("face", "front") else "perspective_shift",
+                        "desc": desc_plain,
+                    }
+                ],
+                "content_that_stay_the_same": [
+                    {
+                        "type": "character_reference:character_same",
+                        "desc": keep_desc,
+                    }
+                ],
+                "style_change_instructions": [
+                    {
+                        "type": "composition_change",
+                        "desc": comp_desc,
+                    }
+                ],
+                "style_that_stay_the_same": [
+                    {
+                        "type": "style_reference",
+                        "desc": (
+                            f"The exact visual style, rendering medium, linework or photographic realism, and natural color palette "
+                            f"of {primary_tag}, under soft even neutral studio lighting."
+                        ),
+                    }
+                ],
+            }
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    return desc_plain
+
+
+def _extract_studio_fg_mask_and_bbox(rgb_u8: np.ndarray, target_bg_rgb: tuple) -> tuple:
+    """Detect uniform outer studio background via border-connected flood fill guarded by color
+    distance + Sobel gradient, equalize ONLY the outer studio background to exact `target_bg_rgb`
+    (eliminating vertical brightness seams between stitched panels while protecting white clothing),
+    and return (cleaned_rgb_u8, (bx1, by1, bx2, by2), bg_was_uniform)."""
+    h, w = rgb_u8.shape[:2]
+    full_bbox = (0, 0, w, h)
+    if h < 32 or w < 32:
+        return rgb_u8.copy(), full_bbox, False
+
+    strip = max(3, min(10, int(round(min(h, w) * 0.015))))
+    border_pixels = np.concatenate([
+        rgb_u8[:strip, :, :].reshape(-1, 3),
+        rgb_u8[-strip:, :, :].reshape(-1, 3),
+        rgb_u8[:, :strip, :].reshape(-1, 3),
+        rgb_u8[:, -strip:, :].reshape(-1, 3),
+    ], axis=0).astype(np.float32)
+
+    b_med = np.median(border_pixels, axis=0)
+    b_std = float(np.std(border_pixels - b_med[None, :]))
+    # Guard: skip background replacement if border looks like a real scenic background
+    if b_std > 28.0:
+        return rgb_u8.copy(), full_bbox, False
+
+    # Check luminance match with expected studio backdrop polarity (don't erase deliberate dark backgrounds)
+    tgt_lum = 0.299 * target_bg_rgb[0] + 0.587 * target_bg_rgb[1] + 0.114 * target_bg_rgb[2]
+    med_lum = float(0.299 * b_med[0] + 0.587 * b_med[1] + 0.114 * b_med[2])
+    if abs(tgt_lum - med_lum) > 95.0:
+        return rgb_u8.copy(), full_bbox, False
+
+    diff = rgb_u8.astype(np.float32) - b_med[None, None, :]
+    dist = np.sqrt(np.sum(diff * diff, axis=2))
+
+    # Gradient barrier prevents leaking across subtle outlines of white garments touching the border
+    gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.sqrt(gx * gx + gy * gy)
+
+    bg_cand = ((dist <= 22.0) & (grad <= 28.0)).astype(np.uint8)
+    n_cc, labels = cv2.connectedComponents(bg_cand, connectivity=4)
+    if n_cc <= 1:
+        return rgb_u8.copy(), full_bbox, False
+
+    border_ids = np.unique(np.concatenate([
+        labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]
+    ]))
+    border_ids = border_ids[border_ids > 0]
+    if border_ids.size == 0:
+        return rgb_u8.copy(), full_bbox, False
+
+    outer_bg = np.isin(labels, border_ids)
+    # Also softly absorb anti-aliased fringe pixels right adjacent to outer_bg with low color distance
+    outer_bg_u8 = outer_bg.astype(np.uint8)
+    dil = cv2.dilate(outer_bg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
+    fringe_bg = (dil > 0) & (~outer_bg) & (dist <= 30.0)
+    final_bg = outer_bg | fringe_bg
+    fg_raw = (~final_bg).astype(np.uint8)
+
+    # Remove tiny dust speckles (< 0.12% of panel area) when finding tight bbox
+    fg_n, fg_lbl, fg_stats, _ = cv2.connectedComponentsWithStats(fg_raw, connectivity=8)
+    min_area = max(24, int(round(h * w * 0.0012)))
+    keep_fg = np.zeros_like(fg_raw)
+    for cid in range(1, fg_n):
+        if int(fg_stats[cid, cv2.CC_STAT_AREA]) >= min_area:
+            keep_fg[fg_lbl == cid] = 1
+
+    fg_area = int(keep_fg.sum())
+    if fg_area < int(h * w * 0.03) or fg_area > int(h * w * 0.97):
+        return rgb_u8.copy(), full_bbox, False
+
+    ys, xs = np.where(keep_fg > 0)
+    bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+    # Smooth 3px edge feather strictly on outer studio background transition
+    fg_f = (1.0 - outer_bg_u8.astype(np.float32))
+    fg_f = np.where(fringe_bg, np.clip((dist - 10.0) / 22.0, 0.0, 1.0), fg_f).astype(np.float32)
+    edge_blur = cv2.GaussianBlur(fg_f, (3, 3), 0.75)
+    # Lock interior foreground to exact 1.0 so character texture/colors stay bit-exact
+    core_fg = cv2.erode(fg_raw, np.ones((3, 3), dtype=np.uint8), iterations=1) > 0
+    alpha = np.where(core_fg, 1.0, edge_blur).astype(np.float32)
+    alpha3 = alpha[:, :, None]
+
+    tgt_arr = np.array(target_bg_rgb, dtype=np.float32)[None, None, :]
+    cleaned = np.clip(rgb_u8.astype(np.float32) * alpha3 + tgt_arr * (1.0 - alpha3) + 0.5, 0, 255).astype(np.uint8)
+    return cleaned, bbox, True
+
+
+def stitch_4col_char_sheet(
+    panel_pils: list,
+    out_w: int,
+    out_h: int,
+    bg_style: str = "white",
+) -> Image.Image:
+    """Stitch [face_closeup, front_full, side_full, back_full] into a seamless horizontal
+    4-column character turnaround sheet of exact size (out_w, out_h) with:
+      - border-connected studio background equalization (eliminates column seams),
+      - unified head-top & floor baseline height alignment across Columns 2, 3, and 4,
+      - balanced framing for Column 1 (Face Close-up)."""
+    if not panel_pils or len(panel_pils) != 4:
+        raise ValueError("Expected exactly 4 panel PIL images: [face, front, side, back].")
+
+    tw = max(128, int(out_w))
+    th = max(64, int(out_h))
+    bg_key = str(bg_style or "white").strip().lower()
+    bg_rgb = CHAR_SHEET_BG_COLOR_MAP.get(bg_key, (255, 255, 255))
+
+    col_x = [int(round(i * float(tw) / 4.0)) for i in range(5)]
+    col_ws = [max(1, col_x[i + 1] - col_x[i]) for i in range(4)]
+
+    cleaned_items = []
+    for p_img in panel_pils:
+        arr = np.asarray(p_img.convert("RGB"), dtype=np.uint8)
+        c_rgb, bbox, is_clean = _extract_studio_fg_mask_and_bbox(arr, bg_rgb)
+        cleaned_items.append((Image.fromarray(c_rgb, mode="RGB"), bbox, is_clean, arr.shape[1], arr.shape[0]))
+
+    sheet = Image.new("RGB", (tw, th), bg_rgb)
+
+    top_margin = float(th) * 0.065
+    floor_y = int(round(float(th) * 0.935))
+    target_fig_h = max(32.0, float(floor_y) - top_margin)
+
+    # Full-body Columns 2, 3, 4 (indices 1, 2, 3): equalize rendered height & share floor baseline
+    full_caps = []
+    for idx in (1, 2, 3):
+        _im, (bx1, by1, bx2, by2), _is_clean, _pw, _ph = cleaned_items[idx]
+        fw = max(1, bx2 - bx1)
+        fh = max(1, by2 - by1)
+        max_w = float(col_ws[idx]) * 0.90
+        full_caps.append(max_w * (float(fh) / float(fw)))
+    common_fig_h = min(target_fig_h, min(full_caps))
+    common_fig_h = max(target_fig_h * 0.65, common_fig_h)
+
+    for idx in range(4):
+        im_clean, (bx1, by1, bx2, by2), is_clean, pw, ph = cleaned_items[idx]
+        cw_i = col_ws[idx]
+        x_base = col_x[idx]
+
+        crop_im = im_clean.crop((bx1, by1, bx2, by2)) if is_clean else im_clean
+        fg_w, fg_h = crop_im.size
+        if idx == 0:
+            # Column 1: Face Close-up — fill column nicely preserving aspect ratio
+            max_w = float(cw_i) * 0.92
+            max_h = float(th) * 0.88
+            sc = min(max_w / float(max(1, fg_w)), max_h / float(max(1, fg_h)))
+            rw = max(1, min(cw_i, int(round(float(fg_w) * sc))))
+            rh = max(1, min(th, int(round(float(fg_h) * sc))))
+            res = crop_im.resize((rw, rh), Image.Resampling.LANCZOS)
+            px = x_base + (cw_i - rw) // 2
+            # If bust touches bottom edge, anchor cleanly at floor_y; otherwise center vertically
+            if is_clean and by2 >= ph - 4:
+                py = max(0, min(th - rh, floor_y - rh))
+            else:
+                py = max(0, (th - rh) // 2)
+            sheet.paste(res, (px, py))
+        else:
+            # Columns 2, 3, 4: Full-Body Front / Side / Back — aligned head-top & floor baseline
+            max_w = float(cw_i) * 0.92
+            sc = min(common_fig_h / float(max(1, fg_h)), max_w / float(max(1, fg_w)))
+            rw = max(1, min(cw_i, int(round(float(fg_w) * sc))))
+            rh = max(1, min(th, int(round(float(fg_h) * sc))))
+            res = crop_im.resize((rw, rh), Image.Resampling.LANCZOS)
+            px = x_base + (cw_i - rw) // 2
+            py = max(0, min(th - rh, floor_y - rh))
+            sheet.paste(res, (px, py))
+
+    return sheet

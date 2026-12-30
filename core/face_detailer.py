@@ -487,7 +487,16 @@ def run_face_detailer(
     ref_tag = backend.format_ref_tag(2)
     work_mult = max(16, int(caps.default_multiple))
     work_size = snap_dim(max(768, min(1024, int(caps.min_crop_long or 768))), work_mult, 512, 1024)
-    fd_steps = max(1, int(round(float(steps) * 0.5)))
+    try:
+        user_fd_steps = int(round(float(fc.get("steps", 0) or 0)))
+    except (TypeError, ValueError):
+        user_fd_steps = 0
+    if user_fd_steps > 0:
+        fd_steps = max(1, min(60, user_fd_steps))
+    elif getattr(caps, "backend_id", "") == "minimax_h3":
+        fd_steps = 6
+    else:
+        fd_steps = max(1, int(round(float(steps) * 0.5)))
     fd_cfg = float(caps.force_cfg) if getattr(caps, "force_cfg", None) is not None else float(cfg)
 
     def _encode_crop_img2img_latent(crop_t, base_lat_dict):
@@ -584,7 +593,23 @@ def run_face_detailer(
             if bp_en:
                 expr_clause = f" Preserve the natural facial expression appropriate for '{bp_en}'."
 
-        if ref_t is not None:
+        if getattr(caps, "backend_id", "") == "minimax_h3":
+            if ref_t is not None:
+                fd_prompt = (
+                    f"The face crop in <image1> is <Subject 1>. "
+                    f"The character facial identity and hairstyle in <image2> is <Subject 2>. "
+                    f"The target image subtly sharpens and refines the eyes and facial detail of <Subject 1> to match <Subject 2>.{expr_clause} "
+                    f"<Subject 1> is partially preserved; its head position, head orientation (NEVER turn a profile face toward the camera), "
+                    f"scale, clothing, rendering style, and background remain unchanged while only fine facial detail sharpens. "
+                    f"<Subject 2> is fully preserved as the facial identity reference.{env_clause}"
+                )
+            else:
+                fd_prompt = (
+                    f"The face crop in <image1> is <Subject 1>. "
+                    f"The target image subtly sharpens and refines the eyes and fine facial detail of <Subject 1>.{expr_clause} "
+                    f"<Subject 1> is fully preserved; only fine facial sharpness improves while identity, pose, orientation, clothing, and background remain unchanged.{env_clause}"
+                )
+        elif ref_t is not None:
             fd_prompt = (
                 f"Subtly sharpen and refine the existing face in {primary_tag} with natural photorealistic detail "
                 f"matching the facial identity and hairstyle of the person in {ref_tag}.{expr_clause} "

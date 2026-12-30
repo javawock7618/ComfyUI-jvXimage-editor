@@ -46,7 +46,7 @@
 ## 全 6 バックエンド共通のスタジオ機能
 
 1. **枠どおり厳密フィット BBox 編集＆実行モード切替：** `Add / Edit`（既定強度 `1.00`）、`Remove`（既定強度 `1.25`・空プロンプト時は接続済み VLM CLIP＋OpenCV 境界判定による自動対象認識（着用物 `worn`／独立物体 `standalone` 自動分岐）、靴 Remove 時の全身クロップ＆後ろ姿かかと向き連動、構造テンソル異方性ラプラス事前消去、テキスト指定時は `"Remove only the {target}..."` 直接消去＋MAE/P95/P99 最小変化時のみ安全フォールバック）、`Replace`（既定強度 `1.25`）、BBox ごとの `Strength` 調整（`0.05〜5.00`）、上下端ロック＋複数枠の相対スケール比自動指定＋枠内ラベル描画、比例クロップ＆単一パス Lanczos-4（ECC＋調和オプティカルフロー）＋被写体保護 2 バンド合成、単体人物および三面図・四面図キャラクターシートの自動 Virtual Try-On（正面・横・背面・顔アップの全パネルを 1 パスで統一着せ替え）、Prompt タブの **`BBox Execution Mode`**（`Auto` / `Single-Pass (1回サンプリング)` / `Per-BBox Crop`）切替。
-2. **自動 Face Detailer（モデル非依存・VAE img2img 顔ディテール補正）：** Ultralytics YOLO（`models/ultralytics/...`）優先／OpenCV Haar 自動フォールバックによる小顔自動検出、VAE エンコード img2img Latent を用いた **`Denoise`** 強度調整（`0.10〜1.00`、既定 **`0.45`**）、`Max Face %` サイズ上限・`Max Faces` 上限、BBox 参照画像との自動顔アイデンティティ連携、サブピクセル ECC 位置合わせ＋楕円フェザー合成を搭載（Ideogram 4.6 使用時は Face Detailer パスの MagicPrompt トークン展開を自動スキップして高速実行）。
+2. **自動 Face Detailer（モデル非依存・VAE img2img 顔ディテール補正）：** Ultralytics YOLO（`models/ultralytics/...`）優先／OpenCV Haar 自動フォールバックによる小顔自動検出、VAE エンコード img2img Latent を用いた **`Steps`** 指定（`0 = Auto`：**`MiniMax-H3-Image` は既定 `6 steps`**、他モデルはメイン `Steps` の半分／`1〜60` 手動上書き可）・**`Denoise`** 強度調整（`0.10〜1.00`、既定 **`0.45`**）、`Max Face %` サイズ上限・`Max Faces` 上限、BBox 参照画像との自動顔アイデンティティ連携、サブピクセル ECC 位置合わせ＋楕円フェザー合成を搭載（Ideogram 4.6 使用時は Face Detailer パスの MagicPrompt トークン展開を自動スキップして高速実行）。
 3. **ゼロ・ピクセルシフト位置合わせエンジン：**
    - **BBox／テキスト局所編集時：** 未編集領域でのサブピクセル平行移動 ECC 補正＋外周色味合わせ＋**未編集ピクセル 100% そのまま保持**（連続編集による全体劣化・ズレを防止）。
    - **全体編集時（BBox なし）：** 照明・天候不変 Sobel エッジマップ上での **ホモグラフィ ECC ＋ 微分同相マクロフロー**（`det(J) >= 0.65`）＋単一フル解像度バイキュービック再サンプリング。
@@ -56,7 +56,8 @@
    - **`MiniMax-H3-Image` / `Ideogram 4.6 dev`（推奨）：** 上下（`-60°〜+90°`）・左右（`-180°〜+180°`）とも制限なしの簡潔な直接カメラ回転プロンプトで 360° 視点変更（Ideogram Snapback 自動バイパス・MagicPrompt シード連動・Global プロンプトの競合カメラ指示自動除外に対応）。
    - **`Qwen-Image-Edit-2511`（Multiple-Angles LoRA 併用推奨）：** `fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA`（`<sks>` 書式、8方位×4仰角×3距離＝96ポーズ）を Angle 有効時のみ自動適用し、風景を含む 360° 視点変更に対応。
    - **`Qwen-Image-2.1` / `FLUX 3 Image Klein`：** 上下（`-60°〜+90°`）は制限なし、左右は **`±45°`**（2 倍スケーリング：`±45°` で画面幅 `50%` 拡張、`15%〜50%`・既定 **`25%`** の可変グレー余白 `pan_outpaint` リレー）で空間拡張。Multi-Shot バッチ出力および BBox 編集 → アングル変換の自動 2 ステップ連携にも対応。
-7. **快適なスタジオ UI：** `⚡ Draft` / `▶ Run`（`ExecutionBlocker` 対応）、Before/After スプリット比較＋実行プロンプト確認＋`➕ Apply as Layer`、右サイドバー最下部ドックのライブサンプリングプレビュー（`Auto` / `Fast RGB` / `Off`）、ゼロ余白 `▸ I/O` 折りたたみ、**Nodes 2.0（Frontend 1.61+）＆ 1.0 完全対応**。
+7. **4 列キャラクターシート生成（`🧍 4-Col Sheet` — 4-Shot 個別生成＆自動合成 / 1-Pass 両対応）：** Prompt タブのワンクリックプリセット（`8:3` / `2:1` / `16:9` クイックサイズ付き）で `[1: 顔クローズアップ | 2: 正面全身 | 3: 横全身 | 4: 背面全身]` の 4 列シートを高精度生成。既定の **4-Shot Stitch（`4shot`）** では高解像度ポートレートパネルを 4 枚個別生成（`Front` で靴・全身衣装を確定し、元参照＋`Front` を `Side` / `Back` へ連携、`Front` のみ Face Detailer 自動適用、`Ideogram46Snapback` 自動バイパス、**Ideogram 4.6 安定化**（公式 `image1`/`image2` スロット修正・`max_length=8192`・`ReferenceMultiLatent`＋全参照 32px スナップ・MagicPrompt `temp=0.25`＋JSON 検証/再試行/Direct JSON フォールバック・約 1.04 MP `832×1248` パネル）、**MiniMax-H3-Image 最適化**（約 2 MP パネル・元比率/縮小なし参照・`<imageN>/<Subject>`（`fully preserved`） 形式・Face Detailer `denoise<=0.22` 安全上限）、および Qwen 2511 Multi-Angle LoRA 連携対応）し、外周スタジオ背景の境目均質化・全身 3 列の頭頂線＆床ライン自動整列結合を実行。Compare に `Sheet` / `Face` / `Front` / `Side` / `Back` タブを表示します（高速な **1-Pass Prompt（`1pass`）** へも切替可／`MOSS-Image` 接続時はグレーアウト＆自動スキップ）。
+8. **快適なスタジオ UI：** `⚡ Draft` / `▶ Run`（`ExecutionBlocker` 対応）、Before/After スプリット比較＋実行プロンプト確認＋`➕ Apply as Layer`、右サイドバー最下部ドックのライブサンプリングプレビュー（`Auto` / `Fast RGB` / `Off`）、ゼロ余白 `▸ I/O` 折りたたみ、**Nodes 2.0（Frontend 1.61+）＆ 1.0 完全対応**。
 
 ---
 
