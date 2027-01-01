@@ -188,6 +188,7 @@ class jvX_Backend_MiniMaxH3:
                 "vae": ("VAE",),
             },
             "optional": {
+                "vl_clip": ("CLIP",),
                 "use_latent_noise_mask": ("BOOLEAN", {"default": False}),
             },
         }
@@ -202,6 +203,7 @@ class jvX_Backend_MiniMaxH3:
         model,
         clip,
         vae,
+        vl_clip=None,
         use_latent_noise_mask=False,
     ):
         return (
@@ -210,6 +212,7 @@ class jvX_Backend_MiniMaxH3:
                 clip=clip,
                 vae=vae,
                 use_latent_noise_mask=bool(use_latent_noise_mask),
+                vl_clip=vl_clip,
             ),
         )
 
@@ -369,6 +372,7 @@ class jvX_Image_Editor:
             "optional": {
                 "backend": ("JVX_IMG_BACKEND",),
                 "prompt_in": ("STRING", {"forceInput": True}),
+                "vl_clip": ("CLIP",),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -390,6 +394,7 @@ class jvX_Image_Editor:
         editor_state="{}",
         backend=None,
         prompt_in=None,
+        vl_clip=None,
         unique_id=None,
     ):
         t0 = time.time()
@@ -1280,7 +1285,7 @@ class jvX_Image_Editor:
                     auto_rem_info = None
                     if is_blank_remove_cl:
                         auto_rem_info = detect_remove_target_auto(
-                            clip=getattr(backend, "clip", None),
+                            clip=backend.get_vl_clip(override_clip=vl_clip) if hasattr(backend, "get_vl_clip") else (vl_clip if vl_clip is not None else getattr(backend, "clip", None)),
                             full_rgb_u8=working_rgb,
                             cluster=cl,
                             cw=out_w,
@@ -2232,6 +2237,8 @@ class jvX_Image_Editor:
                     background_hint=comb_hint,
                     global_edit_prompt=global_for_angle,
                     gray_margin_pct=gray_margin_pct,
+                    use_vl_keypoint_hint=bool(ma_cfg.get("vlKeypointHint", True)),
+                    vl_clip=vl_clip,
                     unique_id=unique_id,
                     shot_idx=s_idx,
                     total_shots=n_shots,

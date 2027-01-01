@@ -68,14 +68,24 @@ class ImageEditorBackend:
         capabilities: BackendCapabilities,
         outpaint_lora: str = LORA_AUTO_CHOICE,
         outpaint_lora_strength: float = 1.0,
+        vl_clip=None,
     ):
         self.model = model
         self.clip = clip
         self.vae = vae
+        self.vl_clip = vl_clip
         self.capabilities = capabilities
         self.outpaint_lora = str(outpaint_lora or LORA_AUTO_CHOICE)
         self.outpaint_lora_strength = float(outpaint_lora_strength if outpaint_lora_strength is not None else 1.0)
         self._cached_outpaint_state = None
+
+    def get_vl_clip(self, override_clip=None):
+        """Return the preferred Vision-Language CLIP for VL Keypoint Hint & Remove auto-detection."""
+        if override_clip is not None:
+            return override_clip
+        if getattr(self, "vl_clip", None) is not None:
+            return self.vl_clip
+        return self.clip
 
     def get_outpaint_model_and_state(self):
         if self._cached_outpaint_state is None:

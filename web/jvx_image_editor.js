@@ -829,6 +829,32 @@ function isInputConnected(node, inputName) {
     return Boolean(inp && inp.link != null);
 }
 
+function isVlClipConnected(node) {
+    if (isInputConnected(node, "vl_clip")) return true;
+    try {
+        if (!node || !Array.isArray(node.inputs) || !node.graph) return false;
+        const inp = node.inputs.find((i) => i && i.name === "backend");
+        if (!inp || inp.link == null) return false;
+        const graph = node.graph;
+        const visited = new Set([node.id]);
+        let curLinkId = inp.link;
+        for (let depth = 0; depth < 24 && curLinkId != null; depth++) {
+            const linkObj = _getGraphLink(graph, curLinkId);
+            if (!linkObj) break;
+            const originNode = _getGraphNodeById(graph, linkObj.origin_id);
+            if (!originNode || visited.has(originNode.id)) break;
+            visited.add(originNode.id);
+            if (originNode.mode === 2) return false;
+            if (isInputConnected(originNode, "vl_clip")) return true;
+            if (_matchBackendProfileForNode(originNode)) return false;
+            const picked = _pickUpstreamBackendInput(originNode, graph, linkObj.origin_slot ?? 0);
+            if (!picked.matched || !picked.input || picked.input.link == null) break;
+            curLinkId = picked.input.link;
+        }
+    } catch {}
+    return false;
+}
+
 function ensureStyles() {
     if (document.getElementById("jvx-image-editor-styles")) return;
     const style = document.createElement("style");
@@ -2367,6 +2393,7 @@ function defaultState() {
             elevation: 0,
             distance: 1.0,
             grayMarginPct: 25,
+            vlKeypointHint: true,
             backgroundHint: "",
             multiShot: false,
             shots: [],
@@ -2476,6 +2503,7 @@ function normalizeState(raw) {
                 elevation: el,
                 distance: dist,
                 grayMarginPct,
+                vlKeypointHint: src.vlKeypointHint !== false,
                 backgroundHint: String(src.backgroundHint ?? src.sceneHint ?? ""),
                 multiShot: Boolean(src.multiShot),
                 shots,
@@ -9241,6 +9269,36 @@ function attachImageEditorUI(node) {
         });
         gmField.append(gmLb, gmRng);
         cSec.append(gmField);
+
+        const vlKpRow = document.createElement("label");
+        vlKpRow.className = "jvx-ie-row";
+        vlKpRow.style.cursor = "pointer";
+        vlKpRow.addEventListener("pointerdown", (e) => e.stopPropagation());
+        const vlKpChk = document.createElement("input");
+        vlKpChk.type = "checkbox";
+        vlKpChk.checked = ma.vlKeypointHint !== false;
+        vlKpChk.addEventListener("change", () => {
+            ma.vlKeypointHint = vlKpChk.checked;
+            persistState();
+        });
+        const vlKpTxt = document.createElement("span");
+        vlKpTxt.textContent = "VL Keypoint Hint (Auto Landmark Framing)";
+        vlKpRow.title = "Uses the connected VLM CLIP to find 1-2 prominent landmarks (bed, car, person, building, etc.) and predict their new orientation at the target angle, appending a short framing cue (cached per image & angle).";
+        const vlClipLinked = isVlClipConnected(node);
+        vlKpRow.append(vlKpChk, vlKpTxt);
+        if (vlClipLinked) {
+            const vlBadge = document.createElement("span");
+            vlBadge.style.cssText = "margin-left:auto;font-size:9px;font-weight:700;color:#4ade80;";
+            vlBadge.textContent = "● vl_clip";
+            vlKpRow.append(vlBadge);
+        }
+        cSec.append(vlKpRow);
+        if (ma.vlKeypointHint !== false && prof.id === "minimax_h3" && !vlClipLinked) {
+            const vlWarn = document.createElement("div");
+            vlWarn.style.cssText = "font-size:9px;color:#fbbf24;line-height:1.3;margin-top:-2px;";
+            vlWarn.textContent = "ℹ MiniMax-H3 CLIP is text-only — connect vl_clip (Qwen-VL / Qwen3-VL / Qwen3.5) on Editor or H3 Backend.";
+            cSec.append(vlWarn);
+        }
 
         const hintField = document.createElement("div");
         hintField.className = "jvx-ie-field";

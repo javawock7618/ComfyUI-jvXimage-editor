@@ -2114,16 +2114,32 @@ def _vlm_detect_remove_target(clip, marked_rgb_u8: np.ndarray, seed: int = 42) -
         pass
 
     tokens = None
+    full_pic_r = chat_tmpl.replace("{}", f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}")
+    full_raw_r = chat_tmpl.replace("{}", f"<|vision_start|><|image_pad|><|vision_end|>\n{user_q}")
+    full_plain_r = chat_tmpl.replace("{}", user_q)
     candidates = [
-        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d]),
-        (f"<|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d]),
-        (f"<image1>\n{user_q}", [vl_img_4d]),
-        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d.movedim(-1, 1)]),
-        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", [vl_img_4d[0]]),
+        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", {"images": [vl_img_4d], "llama_template": chat_tmpl}),
+        (f"<|vision_start|><|image_pad|><|vision_end|>\n{user_q}", {"images": [vl_img_4d], "llama_template": chat_tmpl}),
+        (f"<image1>\n{user_q}", {"images": [vl_img_4d], "llama_template": chat_tmpl}),
+        (full_pic_r, {"images": [vl_img_4d], "skip_template": True, "thinking": False}),
+        (full_raw_r, {"images": [vl_img_4d], "skip_template": True, "thinking": False}),
+        (full_plain_r, {"images": [vl_img_4d], "skip_template": True, "thinking": False}),
+        (full_pic_r, {"image": vl_img_4d[0], "skip_template": True, "thinking": False}),
+        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", {"images": [vl_img_4d.movedim(-1, 1)], "llama_template": chat_tmpl}),
+        (f"Picture 1: <|vision_start|><|image_pad|><|vision_end|>\n{user_q}", {"images": [vl_img_4d[0]], "llama_template": chat_tmpl}),
     ]
-    for cand_prompt, cand_imgs in candidates:
+    try:
+        tok_sig = inspect.signature(clip.tokenize)
+        tok_has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tok_sig.parameters.values())
+        tok_params = set(tok_sig.parameters.keys())
+    except Exception:
+        tok_has_var, tok_params = True, set()
+    for cand_prompt, cand_kw in candidates:
         try:
-            cand_tok = clip.tokenize(cand_prompt, images=cand_imgs, llama_template=chat_tmpl)
+            eff_kw = dict(cand_kw) if tok_has_var else {k: v for k, v in cand_kw.items() if k in tok_params}
+            if "images" not in eff_kw and "image" not in eff_kw:
+                continue
+            cand_tok = clip.tokenize(cand_prompt, **eff_kw)
             c_len, c_embed = _inspect_clip_bound_tokens(cand_tok)
             if (c_embed and not base_embed) or (c_len >= base_len + 16):
                 tokens = cand_tok

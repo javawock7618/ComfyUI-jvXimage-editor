@@ -14,8 +14,7 @@ from .base import BackendCapabilities, ImageEditorBackend
 class MiniMaxH3ImageBackend(ImageEditorBackend):
     """Backend adapter for MiniMax-H3-Image (MiniMaxH3ImageConditioning, ComfyUI 0.45.0+).
     - Supports up to 16 reference images (<image1> ..), 24ch 1/16 latent, 32px resolution snapping.
-    - Forces CFG=1.0 with ConditioningZeroOut negative conditioning (per PDD 6-step head spec).
-    - Supports optional `vl_clip` (Qwen3-VL etc.) for 2-Step VL 3D Camera Angle inference."""
+    - Forces CFG=1.0 with ConditioningZeroOut negative conditioning (per PDD 6-step head spec)."""
 
     def __init__(
         self,
@@ -29,6 +28,7 @@ class MiniMaxH3ImageBackend(ImageEditorBackend):
             model=model,
             clip=clip,
             vae=vae,
+            vl_clip=vl_clip,
             capabilities=BackendCapabilities(
                 backend_id="minimax_h3",
                 display_name="MiniMax-H3-Image",
@@ -53,7 +53,6 @@ class MiniMaxH3ImageBackend(ImageEditorBackend):
             ),
         )
         self.use_latent_noise_mask = bool(use_latent_noise_mask)
-        self.vl_clip = vl_clip
 
     def encode(
         self,
