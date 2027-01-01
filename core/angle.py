@@ -114,10 +114,10 @@ def build_qwen2511_multi_angle_prompt(
         dist_desc = "medium shot"
 
     prompt = f"<sks> {az_desc} {el_desc} {dist_desc}"
+    extras = []
     kp = str(keypoint_hint or "").strip().rstrip(".")
     if kp:
-        prompt = f"{prompt}, {kp}"
-    extras = []
+        extras.append(kp[0].upper() + kp[1:])
     if str(background_hint or "").strip():
         extras.append(str(background_hint).strip().rstrip("."))
     clean_global = strip_camera_angle_clauses(global_edit_prompt)
@@ -259,6 +259,9 @@ VL_ANGLE_SYSTEM_PROMPT = (
     "  * NEVER contradict the requested elevation (no \"top-down\"/\"high-angle\"/\"looking down\" unless tilting downward; no \"low-angle\"/\"looking up\" unless tilting upward).\n"
     "  * NEVER include degree numbers, clock times, \"rotate\", \"camera\", \"Picture 1\", or \"image 1\".\n"
     "- LAYOUT: ONE concrete sentence (10-22 English words) describing the NEW transformed composition.\n"
+    "  * CRITICAL LEFT/RIGHT SCREEN DIRECTION RULE (for side profiles & 3/4 views): Standing at TARGET camera looking inward at center, "
+    "clock positions CLOCKWISE from TARGET (+1h to +5h, e.g. camera at 3:00 viewing a 6:00 front) face toward the LEFT of the new frame (\"looking toward the left\"); "
+    "clock positions COUNTER-CLOCKWISE from TARGET (-1h to -5h, e.g. camera at 9:00 viewing a 6:00 front) face toward the RIGHT of the new frame (\"looking toward the right\").\n"
     "  * CRITICAL: When orbiting horizontally (>=25 deg) in a street scene, NEVER describe the old unchanged 1-point corridor "
     "(FORBIDDEN: \"street stretches forward\", \"buildings flanking both sides\", \"centered in the distance\"). "
     "Describe OBJECT facing the camera across the horizontal/diagonal road in the foreground.\n"
@@ -278,11 +281,18 @@ VL_ANGLE_SYSTEM_PROMPT = (
     "REASONING: Target camera at 8:30 stands on the left side looking almost straight across the road at the 3:00 glass building and subway entrance.\n"
     "PROMPT: front facing view of the glass office building and subway entrance\n"
     "LAYOUT: The glass office building and subway entrance face straight toward the camera across the snowy road running horizontally in the foreground.\n\n"
+    "[Target: 3:00 (orbited 90 deg RIGHT), eye-level]\n"
+    "SCENE: object\n"
+    "OBJECT: standing woman\n"
+    "CURRENT: facing straight at camera (6:00), back at 12:00\n"
+    "REASONING: Target camera at 3:00 is 3 hours from her 6:00 front (6:00 is clockwise from 3:00, so her face points LEFT).\n"
+    "PROMPT: side profile view of the standing woman\n"
+    "LAYOUT: The standing woman is centered in crisp side profile looking toward the left with the background extending behind her.\n\n"
     "[Target: 9:00 (orbited 90 deg LEFT), eye-level]\n"
     "SCENE: object\n"
     "OBJECT: standing man\n"
     "CURRENT: facing straight at camera (6:00), back at 12:00\n"
-    "REASONING: Target camera at 9:00 is 3 hours from his 6:00 front, showing his profile.\n"
+    "REASONING: Target camera at 9:00 is 3 hours from his 6:00 front (6:00 is counter-clockwise from 9:00, so his face points RIGHT).\n"
     "PROMPT: side profile view of the standing man\n"
     "LAYOUT: The standing man is centered in crisp side profile looking toward the right with the background extending behind him.\n\n"
     "[Target: 7:30 (orbited 45 deg LEFT), eye-level]\n"
@@ -353,6 +363,7 @@ def build_vl_angle_user_prompt(
         horiz_desc = f"{clock_str} (camera moves {az_i} deg LEFT to the left side, looking across toward the RIGHT side of Picture 1)"
         if abs_az >= 25.0:
             street_target_rule = (
+                "Screen-direction note: from this LEFT-side camera looking right, a subject originally facing 6:00 faces toward the RIGHT of the new frame.\n"
                 "Street/outdoor rule: if Picture 1 is a street/corridor, pick a concrete building/storefront/entrance on the RIGHT side "
                 "of Picture 1 as OBJECT (NEVER pick 'street' or 'road'), and describe the road running horizontally/diagonally in the foreground "
                 "(NEVER 'stretches forward with buildings flanking both sides').\n"
@@ -361,6 +372,7 @@ def build_vl_angle_user_prompt(
         horiz_desc = f"{clock_str} (camera moves {az_i} deg RIGHT to the right side, looking across toward the LEFT side of Picture 1)"
         if abs_az >= 25.0:
             street_target_rule = (
+                "Screen-direction note: from this RIGHT-side camera looking left, a subject originally facing 6:00 faces toward the LEFT of the new frame.\n"
                 "Street/outdoor rule: if Picture 1 is a street/corridor, pick a concrete building/storefront/entrance on the LEFT side "
                 "of Picture 1 as OBJECT (NEVER pick 'street' or 'road'), and describe the road running horizontally/diagonally in the foreground "
                 "(NEVER 'stretches forward with buildings flanking both sides').\n"
@@ -538,6 +550,86 @@ _OUTDOOR_BUILDING_RE = re.compile(
 )
 
 
+_CLOCK_TIME_RE = re.compile(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\b")
+_BACK_CLAUSE_RE = re.compile(r"(?i)\b(?:back|backrest|headboard|rear|behind|tail|bumper)\b")
+_FRONT_CLAUSE_RE = re.compile(r"(?i)\b(?:front|face|faces|facing|headlights|grille|foot|chest|toward\s+camera|at\s+camera)\b")
+
+
+def _extract_subject_front_az_from_current(current_str: str):
+    """Extract subject front clock position from VLM's CURRENT line and convert to signed azimuth
+    (6:00 -> 0°, 9:00 -> -90°, 3:00 -> +90°, 12:00 -> 180°). Returns float or None."""
+    raw = str(current_str or "").strip()
+    if not raw:
+        return None
+    clauses = [c.strip() for c in re.split(r"[,;]+", raw) if c and c.strip()]
+    picked = None
+    # Pass 1: clause explicitly describing front/face with a clock time
+    for cl in clauses:
+        m = _CLOCK_TIME_RE.search(cl)
+        if m and _FRONT_CLAUSE_RE.search(cl):
+            picked = (int(m.group(1)), int(m.group(2)))
+            break
+    # Pass 2: any clause with a clock time that is NOT describing the back/headboard/rear
+    if picked is None:
+        for cl in clauses:
+            m = _CLOCK_TIME_RE.search(cl)
+            if m and not _BACK_CLAUSE_RE.search(cl):
+                picked = (int(m.group(1)), int(m.group(2)))
+                break
+    # Pass 3: infer opposite of back/headboard/rear clock time if only back clock was stated
+    if picked is None:
+        for cl in clauses:
+            m = _CLOCK_TIME_RE.search(cl)
+            if m and _BACK_CLAUSE_RE.search(cl):
+                bh, bm = int(m.group(1)), int(m.group(2))
+                fh = ((bh + 6 - 1) % 12) + 1
+                picked = (fh, bm)
+                break
+    if picked is None:
+        # Handle plain text "facing straight at/toward camera" without clock digits
+        if re.search(r"(?i)facing\s+(?:straight\s+)?(?:at|toward)\s+(?:the\s+)?camera", raw):
+            return 0.0
+        return None
+    hr, mn = picked
+    hours = (hr % 12) + (mn / 60.0)
+    deg = ((6.0 - hours) * 30.0 + 180.0) % 360.0 - 180.0
+    return 180.0 if abs(deg + 180.0) < 1e-6 else float(deg)
+
+
+def _enforce_layout_profile_chirality(layout: str, current_str: str, azimuth: float, scene_type: str) -> str:
+    """Verify that the VLM's LAYOUT left/right gaze/facing direction matches true 3D camera orbit
+    physics (prevents VLM from copying 'looking toward the right' on BOTH Az +90° and Az -90°!).
+    Exact formula: screen_x = sin(obj_front_az - cam_az):
+      screen_x < 0 -> subject's front points toward screen LEFT
+      screen_x > 0 -> subject's front points toward screen RIGHT."""
+    s = str(layout or "").strip()
+    if not s or scene_type not in ("object", "building"):
+        return s
+    az = float(azimuth or 0.0)
+    if abs(az) < 15.0 or abs(az) > 165.0:
+        return s
+    obj_az = _extract_subject_front_az_from_current(current_str)
+    if obj_az is None:
+        return s
+    screen_x = math.sin(math.radians(obj_az - az))
+    if abs(screen_x) < 0.45:
+        return s
+    want = "left" if screen_x < 0.0 else "right"
+    wrong = "right" if want == "left" else "left"
+
+    # Replace inverted gaze/facing direction ("looking toward the right", "facing right", etc.)
+    pat = re.compile(
+        rf"(?i)\b((?:looking|facing|turned|turning|pointing|gazing)(?:\s+(?:toward|to)(?:\s+the)?)?\s+){wrong}\b"
+    )
+    fixed = pat.sub(rf"\1{want}", s)
+    if fixed != s:
+        print(
+            f"[ComfyUI-jvXimage-editor] VL Layout chirality guard (Az {az:+.0f}°, obj_front={obj_az:+.0f}°): "
+            f"corrected '{wrong}' -> '{want}'"
+        )
+    return fixed
+
+
 _GENERIC_CORRIDOR_OBJ_RE = re.compile(
     r"(?i)^(?:(?:snow[- ]?covered|snowy|rainy|wet|busy|empty|city|urban|town|wide|narrow|quiet|downtown|japanese|european|main|commercial|shopping)\s+)*"
     r"(?:street|road|roadway|avenue|boulevard|alley|alleyway|lane|highway|corridor|intersection|sidewalk|scene|view|landscape)$"
@@ -640,6 +732,7 @@ def _parse_vlm_angle_reasoning_reply(
 
     layout_clean = _sanitize_vl_layout_sentence(raw_l, elevation=elevation)
     scene_type = _normalize_vl_scene_type(raw_scene, obj, cur, layout_clean)
+    layout_clean = _enforce_layout_profile_chirality(layout_clean, cur, azimuth, scene_type)
 
     # Hard guard against 1-point corridor echo on horizontal outdoor street turns:
     # If VLM echoed the original forward street ("stretches forward with buildings flanking both sides"),
@@ -1156,6 +1249,11 @@ def build_minimax_h3_camera_angle_prompt(
                 f"Completely reverse the 3D perspective to look back from behind <Subject 1>, "
                 f"naturally revealing the opposite side of the scene without horizontally mirroring {primary_tag}."
             )
+        elif 60.0 <= abs_az <= 115.0:
+            spatial_sents.append(
+                f"Position the camera on the {side} side looking across toward the {opp_side}, so a subject originally facing "
+                f"the camera in {primary_tag} appears in crisp side profile looking toward the {opp_side} without horizontally mirroring {primary_tag}."
+            )
         elif abs_az >= 20.0:
             spatial_sents.append(
                 f"Shift the 3D perspective and vanishing points to match the new camera position on the {side} side "
@@ -1164,10 +1262,15 @@ def build_minimax_h3_camera_angle_prompt(
             )
 
     if abs_az >= 3.0:
-        spatial_sents.append(
-            "Keep the camera strictly upright with zero camera roll or Dutch tilt: "
-            "all vertical walls, building edges, poles, and trees remain strictly vertical and the horizon stays flat and horizontal."
-        )
+        if is_outdoor_wide:
+            spatial_sents.append(
+                "Keep the camera strictly upright with zero camera roll or Dutch tilt: "
+                "all vertical walls, building edges, poles, and trees remain strictly vertical and the horizon stays flat and horizontal."
+            )
+        else:
+            spatial_sents.append(
+                "Keep the camera strictly upright and level with zero camera roll or Dutch tilt."
+            )
 
     if bg and not _has_manual_view_cue(bg):
         spatial_sents.append(f"Surrounding environment: {bg}.")
@@ -1202,6 +1305,7 @@ def build_direct_camera_angle_prompt(
     global_edit_prompt: str = "",
     keypoint_hint: str = "",
     vl_trace: dict = None,
+    include_layout: bool = False,
 ) -> str:
     """Build a concise, natural 3D camera viewpoint prompt matching the 3D viewer and UI presets
     (native full 360 deg on MiniMax-H3 & Ideogram 4.6 dev, and vertical pitch / zoom on Qwen 2.1 & FLUX 3).
@@ -1281,6 +1385,11 @@ def build_direct_camera_angle_prompt(
             sentences.append(f"{kp[0].upper() + kp[1:]}.")
     if not sentences:
         sentences.append("Keep the camera angle unchanged.")
+
+    if include_layout and isinstance(vl_trace, dict):
+        lay_s = str(vl_trace.get("layout") or "").strip()
+        if lay_s:
+            sentences.append(lay_s)
 
     # For wide outdoor scenes (street / crowd / building) at strong horizontal turns, add one
     # concise geometric anchor so MagicPrompt breaks the original 1-point corridor / crowd freeze
@@ -1508,7 +1617,7 @@ def execute_backend_camera_angle_shot(
     extra_neg = "gray border, white border, black border, seam, frame, letterbox, duplicated objects, collage, watermark"
     eff_neg = (
         (f"{negative_prompt}, {extra_neg}" if str(negative_prompt or "").strip() else extra_neg)
-        if caps.supports_negative
+        if (caps.supports_negative and abs(float(cfg) - 1.0) > 1e-4)
         else ""
     )
 
@@ -1573,6 +1682,7 @@ def execute_backend_camera_angle_shot(
                 global_edit_prompt=global_edit_prompt,
                 keypoint_hint=vl_kp,
                 vl_trace=vl_trace,
+                include_layout=True,
             )
         src_resized = source_pil.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS)
         src_t = pil_to_tensor(src_resized)
@@ -1642,6 +1752,7 @@ def execute_backend_camera_angle_shot(
                 global_edit_prompt=global_edit_prompt,
                 keypoint_hint=vl_kp,
                 vl_trace=vl_trace,
+                include_layout=(bk != "ideogram_46"),
             )
         src_resized = source_pil.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS)
         src_t = pil_to_tensor(src_resized)
@@ -1849,7 +1960,7 @@ def execute_backend_camera_angle_shot(
             total_sub_stages,
             "sampling",
         )
-        vl_kp_pitch, _, _ = _maybe_get_vl_keypoint(out_pil, 0.0, el, 1.0, f"El {el:+.0f}°")
+        vl_kp_pitch, vl_st_pitch, vl_tr_pitch = _maybe_get_vl_keypoint(out_pil, 0.0, el, 1.0, f"El {el:+.0f}°")
         pitch_prompt = build_direct_camera_angle_prompt(
             azimuth=0.0,
             elevation=el,
@@ -1858,6 +1969,8 @@ def execute_backend_camera_angle_shot(
             background_hint=background_hint,
             global_edit_prompt=global_edit_prompt,
             keypoint_hint=vl_kp_pitch,
+            vl_trace=vl_tr_pitch,
+            include_layout=True,
         )
         p_in_t = pil_to_tensor(out_pil)
         p_enc_res = max(work_w, work_h)
@@ -1887,6 +2000,9 @@ def execute_backend_camera_angle_shot(
             model_override=None,
         )
         out_pil = p_pil.convert("RGB")
+        _vl_log_p = format_vl_reasoning_log(vl_tr_pitch, vl_kp_pitch, vl_st_pitch)
+        if _vl_log_p:
+            log_lines.append(_vl_log_p)
         log_lines.append(f"[Vertical Pitch Pass ({el:+.0f}°)] {pitch_prompt}")
 
     if out_pil.size != (target_w, target_h):

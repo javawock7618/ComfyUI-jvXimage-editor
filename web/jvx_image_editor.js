@@ -9283,7 +9283,7 @@ function attachImageEditorUI(node) {
         });
         const vlKpTxt = document.createElement("span");
         vlKpTxt.textContent = "VL Keypoint Hint (Auto Landmark Framing)";
-        vlKpRow.title = "Uses the connected VLM CLIP to find 1-2 prominent landmarks (bed, car, person, building, etc.) and predict their new orientation at the target angle, appending a short framing cue (cached per image & angle).";
+        vlKpRow.title = "Uses the connected VLM CLIP (or optional vl_clip) to classify the scene (object/street/building/crowd), identify the dominant landmark, and infer its new framing at the target angle (cached per image & angle; on Qwen 2.1 / FLUX 3 applies to vertical pitch & zoom while horizontal stays Pan-Outpaint).";
         const vlClipLinked = isVlClipConnected(node);
         vlKpRow.append(vlKpChk, vlKpTxt);
         if (vlClipLinked) {
