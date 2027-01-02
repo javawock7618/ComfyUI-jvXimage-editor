@@ -8873,15 +8873,36 @@ function attachImageEditorUI(node) {
             const fdAutoSteps = activeProf.id === "minimax_h3"
                 ? 6
                 : Math.max(1, Math.round(Number(state.sampler?.steps ?? activeProf.steps ?? 8) * 0.5));
+            const isH3Fd = activeProf.id === "minimax_h3";
             const fdGrid = document.createElement("div");
             fdGrid.className = "jvx-ie-grid2";
+            const fdDenoiseEl = mkSNum(
+                fd,
+                "denoise",
+                isH3Fd ? "Denoise (H3: 1.00)" : "Denoise",
+                0.05,
+                0.10,
+                1.00,
+                null,
+                2,
+            );
+            if (isH3Fd) {
+                fdDenoiseEl.style.opacity = "0.55";
+                fdDenoiseEl.title = "MiniMax-H3-Image automatically uses 6-step PDD reference mode (denoise=1.00, zero latent, 1344px high-density crop) to avoid low-denoise PDD blur.";
+            }
             fdGrid.append(
                 mkSNum(fd, "steps", `Steps (0=Auto:${fdAutoSteps})`, 1, 0, 60, null, 0),
-                mkSNum(fd, "denoise", "Denoise", 0.05, 0.10, 1.00, null, 2),
+                fdDenoiseEl,
                 mkSNum(fd, "maxFacePct", "Trigger < (%)", 1, 5, 65, null, 0),
                 mkSNum(fd, "maxFaces", "Max Faces", 1, 1, 8, null, 0),
             );
             fdSec.append(fdGrid);
+            if (isH3Fd) {
+                const h3FdNote = document.createElement("div");
+                h3FdNote.style.cssText = "font-size:9px;color:#7dd3fc;line-height:1.3;margin-top:-2px;";
+                h3FdNote.textContent = "ℹ H3 PDD mode: auto denoise 1.00 (zero latent) + 1344px high-density crop.";
+                fdSec.append(h3FdNote);
+            }
 
             const refRow = document.createElement("label");
             refRow.className = "jvx-ie-row";

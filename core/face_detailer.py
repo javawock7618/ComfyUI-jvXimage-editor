@@ -483,17 +483,22 @@ def run_face_detailer(
     targets.sort(key=lambda t: t[5], reverse=True)
     targets = targets[:max_faces]
 
+    is_h3 = (getattr(caps, "backend_id", "") == "minimax_h3")
     primary_tag = backend.format_ref_tag(1)
     ref_tag = backend.format_ref_tag(2)
     work_mult = max(16, int(caps.default_multiple))
-    work_size = snap_dim(max(768, min(1024, int(caps.min_crop_long or 768))), work_mult, 512, 1024)
+    if is_h3:
+        # MiniMax-H3 uses 1/16 spatial VAE compression (84x84 latent at 1344px vs 64x64 at 1024px)
+        work_size = snap_dim(1344, work_mult, 1024, 1536)
+    else:
+        work_size = snap_dim(max(768, min(1024, int(caps.min_crop_long or 768))), work_mult, 512, 1024)
     try:
         user_fd_steps = int(round(float(fc.get("steps", 0) or 0)))
     except (TypeError, ValueError):
         user_fd_steps = 0
     if user_fd_steps > 0:
         fd_steps = max(1, min(60, user_fd_steps))
-    elif getattr(caps, "backend_id", "") == "minimax_h3":
+    elif is_h3:
         fd_steps = 6
     else:
         fd_steps = max(1, int(round(float(steps) * 0.5)))
@@ -547,9 +552,9 @@ def run_face_detailer(
             print(f"[ComfyUI-jvXimage-editor] Face Detailer img2img VAE encode skipped: {enc_err}")
             return None
 
-    g_clean = str(global_prompt_text or "").strip()
-    if g_clean and contains_non_ascii(g_clean):
-        g_clean = translate_to_english(g_clean)
+    # Do NOT inject unrelated global_prompt_text (room/furniture/camera-angle/full-scene prose)
+    # into isolated face crops; rely strictly on measured local crop ambient lighting (`amb_cue`).
+    _ = global_prompt_text
 
     working_rgb = rgb_u8
     enhanced_count = 0
@@ -568,19 +573,27 @@ def run_face_detailer(
         fh = max(16, fy2 - fy1)
         fcx = (fx1 + fx2) * 0.5
         fcy = (fy1 + fy2) * 0.5
-        # Context-padded square crop (~2.8x face size) so the model sees hair, neck, shoulders, & ambient lighting
-        half_side = max(48.0, max(fw, fh) * 1.45)
-        cx1 = max(0, int(round(fcx - half_side)))
-        cy1 = max(0, int(round(fcy - half_side * 1.08)))
-        cx2 = min(img_w, int(round(fcx + half_side)))
-        cy2 = min(img_h, int(round(fcy + half_side * 0.96)))
+        if is_h3:
+            # Tighter high-density crop (~2.3x face size) for MiniMax-H3's 1/16 VAE so the face
+            # receives ~2.7x more latent cells while preserving enough outer context for ECC & blending.
+            half_side = max(48.0, max(fw, fh) * 1.15)
+            cx1 = max(0, int(round(fcx - half_side)))
+            cy1 = max(0, int(round(fcy - half_side * 1.10)))
+            cx2 = min(img_w, int(round(fcx + half_side)))
+            cy2 = min(img_h, int(round(fcy + half_side * 1.02)))
+        else:
+            # Context-padded square crop (~2.8x face size) so the model sees hair, neck, shoulders, & ambient lighting
+            half_side = max(48.0, max(fw, fh) * 1.45)
+            cx1 = max(0, int(round(fcx - half_side)))
+            cy1 = max(0, int(round(fcy - half_side * 1.08)))
+            cx2 = min(img_w, int(round(fcx + half_side)))
+            cy2 = min(img_h, int(round(fcy + half_side * 0.96)))
         crop_w = max(16, cx2 - cx1)
         crop_h = max(16, cy2 - cy1)
 
         raw_crop = working_rgb[cy1:cy2, cx1:cx2].copy()
-        amb_cue = describe_crop_ambient_lighting(raw_crop)
-        env_bits = [b for b in (g_clean.rstrip("."), amb_cue.rstrip(".")) if b]
-        env_clause = f" Match the exact scene lighting and color cast ({'; '.join(env_bits)})." if env_bits else ""
+        amb_cue = describe_crop_ambient_lighting(raw_crop).strip().rstrip(".")
+        env_clause = f" Match the exact scene lighting and color cast ({amb_cue})." if amb_cue else ""
 
         ref_t, bb_prompt = (
             _find_matching_bbox_ref(fx1, fy1, fx2, fy2, img_w, img_h, bboxes, bbox_ref_tensors)
@@ -593,21 +606,28 @@ def run_face_detailer(
             if bp_en:
                 expr_clause = f" Preserve the natural facial expression appropriate for '{bp_en}'."
 
-        if getattr(caps, "backend_id", "") == "minimax_h3":
+        if is_h3:
             if ref_t is not None:
                 fd_prompt = (
                     f"The face crop in <image1> is <Subject 1>. "
                     f"The character facial identity and hairstyle in <image2> is <Subject 2>. "
-                    f"The target image subtly sharpens and refines the eyes and facial detail of <Subject 1> to match <Subject 2>.{expr_clause} "
-                    f"<Subject 1> is partially preserved; its head position, head orientation (NEVER turn a profile face toward the camera), "
-                    f"scale, clothing, rendering style, and background remain unchanged while only fine facial detail sharpens. "
+                    f"The target image is a crisp, high-resolution photograph refining the eyes, irises, pupils, "
+                    f"eyelashes, eyebrows, nose, lips, and natural skin texture of <Subject 1> to faithfully match <Subject 2>.{expr_clause} "
+                    f"<Subject 1> is partially preserved; its exact head position, head orientation "
+                    f"(front, 3/4, or side profile — NEVER turn a profile face toward the camera), gaze direction, scale, "
+                    f"clothing, rendering style, and background remain unchanged while blurry or distorted facial features "
+                    f"are cleanly reconstructed in sharp fine detail. "
                     f"<Subject 2> is fully preserved as the facial identity reference.{env_clause}"
                 )
             else:
                 fd_prompt = (
-                    f"The face crop in <image1> is <Subject 1>. "
-                    f"The target image subtly sharpens and refines the eyes and fine facial detail of <Subject 1>.{expr_clause} "
-                    f"<Subject 1> is fully preserved; only fine facial sharpness improves while identity, pose, orientation, clothing, and background remain unchanged.{env_clause}"
+                    f"The person's face and head in <image1> are <Subject 1>. "
+                    f"The target image is a crisp, high-resolution photograph of <Subject 1> with sharp, naturally detailed eyes, "
+                    f"clear irises and pupils, realistic eyelashes, eyebrows, nose, lips, and natural skin texture.{expr_clause} "
+                    f"<Subject 1> is partially preserved; the exact person identity, face shape, head position, head orientation "
+                    f"(front, 3/4, or side profile — NEVER turn a profile face toward the camera), gaze direction, expression, "
+                    f"hairstyle, clothing, rendering style, and background remain unchanged while blurry or distorted facial "
+                    f"features are cleanly reconstructed in sharp fine detail.{env_clause}"
                 )
         elif ref_t is not None:
             fd_prompt = (
@@ -657,13 +677,20 @@ def run_face_detailer(
                 if hasattr(backend, "_skip_magic_prompt"):
                     backend._skip_magic_prompt = prev_skip_mp
 
-            use_denoise = fd_denoise
-            if fd_denoise < 0.995:
-                img2img_lat = _encode_crop_img2img_latent(crop_tensor, fd_lat)
-                if img2img_lat is not None:
-                    fd_lat = img2img_lat
-                else:
-                    use_denoise = 1.0
+            if is_h3:
+                # MiniMax-H3-Image is a 6-step PDD distilled model: `<image1>` already anchors the crop,
+                # whereas low-denoise img2img corrupts PDD timesteps and traps upscaled blur in the latent.
+                use_denoise = 1.0
+                use_zero_lat = True
+            else:
+                use_denoise = fd_denoise
+                use_zero_lat = False
+                if fd_denoise < 0.995:
+                    img2img_lat = _encode_crop_img2img_latent(crop_tensor, fd_lat)
+                    if img2img_lat is not None:
+                        fd_lat = img2img_lat
+                    else:
+                        use_denoise = 1.0
             _, gen_pil, _, _ = backend.sample_and_decode(
                 positive=fd_pos,
                 negative=fd_neg,
@@ -677,6 +704,7 @@ def run_face_detailer(
                 sampler_name=sampler_name,
                 scheduler=scheduler,
                 denoise=use_denoise,
+                force_zero_latent=use_zero_lat,
                 preview_mode=preview_mode,
             )
             gen_u8 = unpad_isotropic_crop_to_u8(gen_pil, pad_box, crop_w, crop_h, work_size, work_size)
@@ -704,6 +732,7 @@ def run_face_detailer(
     d_min = min(used_denoises) if used_denoises else fd_denoise
     d_max = max(used_denoises) if used_denoises else fd_denoise
     denoise_str = f"{d_max:.2f}" if abs(d_max - d_min) < 1e-4 else f"{d_min:.2f}..{d_max:.2f}"
-    summary = f"[Face Detailer ({det_label}, {fd_steps} steps, cfg={fd_cfg:.2f}, denoise={denoise_str}) • enhanced {enhanced_count} face(s): {', '.join(detail_notes)}]"
+    mode_tag = f"denoise={denoise_str} PDD-zero, {work_size}px" if is_h3 else f"denoise={denoise_str}"
+    summary = f"[Face Detailer ({det_label}, {fd_steps} steps, cfg={fd_cfg:.2f}, {mode_tag}) • enhanced {enhanced_count} face(s): {', '.join(detail_notes)}]"
     print(f"[ComfyUI-jvXimage-editor] {summary}")
     return Image.fromarray(working_rgb, mode="RGB"), summary
