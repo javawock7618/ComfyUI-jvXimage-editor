@@ -203,6 +203,29 @@ const BACKEND_PROFILES = {
         angleMode: "none",
         supportsCharSheet: false,
     },
+    krea2: {
+        id: "krea2",
+        nodeType: "jvX_Backend_Krea2",
+        name: "Krea 2 (T2I / Qwen-Edit-Plus Ref)",
+        short: "Krea 2",
+        color: "#06b6d4",
+        steps: 8,
+        cfg: 1.0,
+        sampler: "euler",
+        scheduler: "simple",
+        multiple: 16,
+        guideMode: "coords",
+        supportsNegative: true,
+        mpPresets: [1.0, 1.5, 2.0, 4.0],
+        maxDim: 4096,
+        draftScale: 0.25,
+        draftSteps: 3,
+        maxAzimuth: 45,
+        minElevation: -60,
+        maxElevation: 90,
+        angleMode: "none",
+        supportsCharSheet: false,
+    },
     canvas_only: {
         id: "canvas_only",
         nodeType: "",
@@ -8341,7 +8364,7 @@ function attachImageEditorUI(node) {
             ? state.prompt.bboxExecMode
             : "auto";
         state.prompt.bboxExecMode = curExec;
-        const autoExecDesc = (_bp.id === "minimax_h3" || _bp.id === "qwen_edit_2511" || _bp.id === "ideogram_46" || _bp.id === "moss_image") ? "Per-BBox Crop" : "Single-Pass";
+        const autoExecDesc = (_bp.id === "minimax_h3" || _bp.id === "qwen_edit_2511" || _bp.id === "ideogram_46" || _bp.id === "moss_image" || _bp.id === "krea2") ? "Per-BBox Crop" : "Single-Pass";
         for (const [v, txt] of [
             ["auto", `Auto (${autoExecDesc})`],
             ["single", "Single-Pass (1 Sample All BBoxes)"],
@@ -8751,7 +8774,7 @@ function attachImageEditorUI(node) {
         dSec.className = "jvx-ie-sec";
         const dScale = clamp(Number(state.draft.scale ?? 0.25), 0.25, 1.0);
         const dMult = Math.max(curMult, activeProf.multiple || 8, 16);
-        const dMinSide = (activeProf.id === "minimax_h3" || activeProf.id === "qwen_edit_2511" || activeProf.id === "ideogram_46" || activeProf.id === "moss_image") ? 256 : 64;
+        const dMinSide = (activeProf.id === "minimax_h3" || activeProf.id === "qwen_edit_2511" || activeProf.id === "ideogram_46" || activeProf.id === "moss_image" || activeProf.id === "krea2") ? 256 : 64;
         const calcDraftBadgeDims = (cw0, ch0) => {
             const ar0 = cw0 / Math.max(1, ch0);
             let iw = cw0 * dScale;

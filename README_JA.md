@@ -4,7 +4,7 @@
 
 **6 種の編集可能画像モデルバックエンドに対応した、ComfyUI 向け「ほぼプロンプトレス」統合スタジオ・イメージエディタです。**
 
-**エディタ本体（UI＋画像処理基盤）とモデルコア（6 Backends）を完全分離**したモジュラー設計により、**MiniMax-H3-Image**、**Qwen-Image-2.1**、**Qwen-Image-Edit-2511**、**FLUX 3 Image Klein**、**Ideogram 4.6 dev**、**MOSS-Image（T2I / Edit LoRA 自動切替）** を、たった 1 本の `JVX_IMG_BACKEND` ケーブルを繋ぎ替えるだけで同じ直感 UI から扱えます。
+**エディタ本体（UI＋画像処理基盤）とモデルコア（7 Backends）を完全分離**したモジュラー設計により、**MiniMax-H3-Image**、**Qwen-Image-2.1**、**Qwen-Image-Edit-2511**、**FLUX 3 Image Klein**、**Ideogram 4.6 dev**、**MOSS-Image（T2I / Edit LoRA 自動切替）** を、たった 1 本の `JVX_IMG_BACKEND` ケーブルを繋ぎ替えるだけで同じ直感 UI から扱えます。
 
 > **補足：** このカスタムノードは **Gemini** で作成しました。
 
@@ -16,11 +16,11 @@
 - **不要物を消したいとき：** BBox で囲み、Action を **Remove** にしてプロンプト空欄（または消したい対象名のみ入力）で実行。
 - **人物や小物を追加・差し替えたいとき：** BBox を描き、参照画像を枠へドロップして実行。
 - **文字を入れたいとき：** **`+ Text`** で枠を描き、OS インストール済みフォントを選んで **AI Blend** または **Direct Overlay** で配置。
-- **モデルを切り替えたいとき：** `jvX Backend: MiniMax-H3-Image` / `Qwen-Image-2.1` / `Qwen-Image-Edit-2511` / `FLUX 3 Image Klein` / `Ideogram 4.6 dev` / `MOSS-Image` の 6 種を繋ぎ替えるだけ。接続されたモデルを UI が自動判別し、推奨ステップ数・Draft 初期値（`0.25` 倍率）・CFG・解像度倍数（8 / 16 / 32）・MP プリセット（0.5〜2MP / 1〜16MP）・BBox ガイド方式を自動で切り替えます。
+- **モデルを切り替えたいとき：** `jvX Backend: MiniMax-H3-Image` / `Qwen-Image-2.1` / `Qwen-Image-Edit-2511` / `FLUX 3 Image Klein` / `Ideogram 4.6 dev` / `MOSS-Image` / `Krea 2` の 6 種を繋ぎ替えるだけ。接続されたモデルを UI が自動判別し、推奨ステップ数・Draft 初期値（`0.25` 倍率）・CFG・解像度倍数（8 / 16 / 32）・MP プリセット（0.5〜2MP / 1〜16MP）・BBox ガイド方式を自動で切り替えます。
 
 ---
 
-## 対応モデルバックエンド一覧（6 Backends）
+## 対応モデルバックエンド一覧（7 Backends）
 
 ```text
 [jvX Backend: MiniMax-H3-Image]     (model, clip, vae, use_latent_noise_mask?)  ──┐
@@ -28,7 +28,8 @@
 [jvX Backend: Qwen-Image-Edit-2511] (model, clip, vae, multi_angle_lora?)       ──┼──▶ [ComfyUI-jvXimage-editor] ──▶ image
 [jvX Backend: FLUX 3 Image Klein]   (model, clip, vae, guidance?, outpaint_lora?)─┤      (Canvas / BBox / Angle (Beta) / Color / Compare)
 [jvX Backend: Ideogram 4.6 dev]     (model, clip, vae, mu/std/alpha, snapback?) ──┤
-[jvX Backend: MOSS-Image]           (model, clip, vae, edit_lora?, slg_t2i?)    ──┘
+[jvX Backend: MOSS-Image]           (model, clip, vae, edit_lora?, slg_t2i?)    ──┤
+[jvX Backend: Krea 2]               (model, clip, vae, style_ref_lora?, shift?) ──┘
 ```
 
 | バックエンドノード | ComfyUI エンコード経路 | 推奨デフォルト値（Full / Draft） | 主な対応機能・特徴 |
@@ -86,9 +87,9 @@ ComfyUI を再起動し、ブラウザをスーパーリロード（`Ctrl + F5`�
 
 ## クイックスタート
 
-1. **`jvX / jvXimage-editor / Backends`** カテゴリから使いたいモデルのバックエンドノード（全 6 種：`jvX Backend: MiniMax-H3-Image`、`Qwen-Image-2.1`、`Qwen-Image-Edit-2511`、`FLUX 3 Image Klein`、`Ideogram 4.6 dev`、`MOSS-Image`）を追加し、`model` / `clip` / `vae` を接続します。
+1. **`jvX / jvXimage-editor / Backends`** カテゴリから使いたいモデルのバックエンドノード（全 7 種：`jvX Backend: MiniMax-H3-Image`、`Qwen-Image-2.1`、`Qwen-Image-Edit-2511`、`FLUX 3 Image Klein`、`Ideogram 4.6 dev`、`MOSS-Image`）を追加し、`model` / `clip` / `vae` を接続します。
 2. **`jvX / jvXimage-editor`** から **`ComfyUI-jvXimage-editor`** を追加し、バックエンドノードの `backend` 出力をエディタの `backend` 入力へ接続します。
-   - 上部バーにモデルバッジ（例：`● Qwen 2.1`、`● MiniMax H3`、`● FLUX 3 Klein`、`● Ideogram 4.6`、`● MOSS-Image`）が表示され、バックエンドごとにサンプラー設定（Steps・CFG・Denoise・Sampler・Scheduler・Draft 倍率/Steps/CFG・倍数・ガイド方式）を個別記憶します（初回切替時のみ推奨デフォルトを読み込み、`↺ Defaults` ボタンで明示リセット可能）。`Branch` / `Switch` / `Reroute` 経由の切替にも自動追従します。
+   - 上部バーにモデルバッジ（例：`● Qwen 2.1`、`● MiniMax H3`、`● FLUX 3 Klein`、`● Ideogram 4.6`、`● MOSS-Image`、`● Krea 2`）が表示され、バックエンドごとにサンプラー設定（Steps・CFG・Denoise・Sampler・Scheduler・Draft 倍率/Steps/CFG・倍数・ガイド方式）を個別記憶します（初回切替時のみ推奨デフォルトを読み込み、`↺ Defaults` ボタンで明示リセット可能）。`Branch` / `Switch` / `Reroute` 経由の切替にも自動追従します。
 3. キャンバスへ画像（または Camera RAW）をドラッグ＆ドロップし、BBox 描画・参照画像ドロップ・Text 配置などを行って **⚡ Draft** または **▶ Run** をクリックします。
 
 ---
@@ -98,7 +99,7 @@ ComfyUI を再起動し、ブラウザをスーパーリロード（`Ctrl + F5`�
 ```text
 ComfyUI-jvXimage-editor/
 ├── __init__.py               # ComfyUI エントリポイント・WEB_DIRECTORY
-├── nodes.py                  # jvX_Image_Editor 本体 ＋ 6 種の Backend ノード
+├── nodes.py                  # jvX_Image_Editor 本体 ＋ 7 種の Backend ノード
 ├── core/
 │   ├── utils.py              # パス管理・RAW/PIL/Tensor 変換・最大 8192px スナップ・翻訳
 │   ├── canvas.py             # レイヤー合成・OS フォントスキャン＆描画・マスク・BBox 描画
@@ -116,7 +117,8 @@ ComfyUI-jvXimage-editor/
 │   ├── qwen_edit_2511.py     # Qwen-Image-Edit-2511 アダプタ (TextEncodeQwenImageEditPlus ＋ 360° Multi-Angle LoRA)
 │   ├── flux3_klein.py        # FLUX 3 Image Klein (5.6B) アダプタ (CLIPTextEncode + ReferenceLatent)
 │   ├── ideogram_46.py        # Ideogram 4.6 dev (9.3B) アダプタ (Ideogram4Scheduler + ReferenceLatent + Snapback)
-│   └── moss_image.py         # MOSS-Image (5B) 統合 T2I ＋ 自動 Edit-LoRA アダプタ (TextEncodeMOSSImageEdit, 25st / CFG 2.5 / er_sde+simple)
+│   ├── moss_image.py         # MOSS-Image (5B) 統合 T2I ＋ 自動 Edit-LoRA アダプタ (TextEncodeMOSSImageEdit, 25st / CFG 2.5 / er_sde+simple)
+│   └── krea2.py              # Krea 2 (Turbo / RAW) T2I ＋ TextEncodeQwenImageEditPlus 参照アダプタ（参照時 Auto LoRA / T2I 自動 OFF）
 └── web/
     └── jvx_image_editor.js   # モデル自動認識対応スタジオ UI (Nodes 2.0 / 1.0 完全対応)
 ```

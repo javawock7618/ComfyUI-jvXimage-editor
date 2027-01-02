@@ -17,6 +17,7 @@ from .backends import (
     ImageEditorBackend,
     MiniMaxH3ImageBackend,
     MossImageBackend,
+    Krea2Backend,
     QwenEdit2511Backend,
     QwenImage21Backend,
 )
@@ -82,11 +83,13 @@ from .core.utils import (
     MAGIC_PROMPT_LORA_AUTO_CHOICE,
     MAX_CANVAS_DIM,
     MOSS_EDIT_LORA_AUTO_CHOICE,
+    KREA2_STYLE_LORA_AUTO_CHOICE,
     MULTI_ANGLE_LORA_AUTO_CHOICE,
     contains_non_ascii,
     emit_editor_status,
     get_magic_prompt_lora_choices,
     get_moss_edit_lora_choices,
+    get_krea2_style_lora_choices,
     get_multi_angle_lora_choices,
     get_outpaint_lora_choices,
     load_pil_rgba,
@@ -355,6 +358,58 @@ class jvX_Backend_MossImage:
                 edit_format=str(edit_format or "Moss-Image-Edit"),
                 image_strength=float(image_strength),
                 use_slg_t2i=bool(use_slg_t2i),
+            ),
+        )
+
+
+
+class jvX_Backend_Krea2:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+            },
+            "optional": {
+                "style_ref_lora": (get_krea2_style_lora_choices(), {"default": KREA2_STYLE_LORA_AUTO_CHOICE}),
+                "style_ref_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "ref_latent_method": (["index_timestep_zero", "offset", "index", "uxo/uno", "none"], {"default": "index_timestep_zero"}),
+                "use_flux_shift": ("BOOLEAN", {"default": True}),
+                "max_shift": ("FLOAT", {"default": 1.15, "min": 0.0, "max": 5.0, "step": 0.05}),
+                "base_shift": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 5.0, "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = ("JVX_IMG_BACKEND",)
+    RETURN_NAMES = ("backend",)
+    FUNCTION = "create_backend"
+    CATEGORY = "jvX / jvXimage-editor / Backends"
+
+    def create_backend(
+        self,
+        model,
+        clip,
+        vae,
+        style_ref_lora=KREA2_STYLE_LORA_AUTO_CHOICE,
+        style_ref_lora_strength=1.0,
+        ref_latent_method="index_timestep_zero",
+        use_flux_shift=True,
+        max_shift=1.15,
+        base_shift=0.50,
+    ):
+        return (
+            Krea2Backend(
+                model=model,
+                clip=clip,
+                vae=vae,
+                style_ref_lora=style_ref_lora,
+                style_ref_lora_strength=float(style_ref_lora_strength),
+                ref_latent_method=str(ref_latent_method or "index_timestep_zero"),
+                use_flux_shift=bool(use_flux_shift),
+                max_shift=float(max_shift),
+                base_shift=float(base_shift),
             ),
         )
 
@@ -809,7 +864,7 @@ class jvX_Image_Editor:
             primary_tag=primary_tag,
             use_json_bbox=bool(caps.use_json_bbox_prompt),
             turnaround_info=turnaround_info,
-            concise_tryon=(caps.backend_id == "moss_image"),
+            concise_tryon=(caps.backend_id in ("moss_image", "krea2")),
             sketch_mode=sketch_mode,
             sketch_info=sketch_info,
         )
@@ -2339,6 +2394,7 @@ NODE_CLASS_MAPPINGS = {
     "jvX_Backend_Flux3Klein": jvX_Backend_Flux3Klein,
     "jvX_Backend_Ideogram46": jvX_Backend_Ideogram46,
     "jvX_Backend_MossImage": jvX_Backend_MossImage,
+    "jvX_Backend_Krea2": jvX_Backend_Krea2,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2349,4 +2405,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "jvX_Backend_Flux3Klein": "jvX Backend: FLUX 3 Image Klein",
     "jvX_Backend_Ideogram46": "jvX Backend: Ideogram 4.6 dev",
     "jvX_Backend_MossImage": "jvX Backend: MOSS-Image",
+    "jvX_Backend_Krea2": "jvX Backend: Krea 2",
 }

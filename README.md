@@ -16,7 +16,7 @@ Instead of wiring dozens of nodes and writing fragile long prompts for every mod
 - **Erase an object:** Draw a BBox, pick **Remove**, leave the prompt blank (or specify only a target item to remove), and run.
 - **Insert or swap a character/object:** Draw a BBox, drop a reference photo onto the box, and run.
 - **Add typography:** Drag **+ Text**, pick any installed OS font, and choose **AI Blend** or **Direct Overlay**.
-- **Switch models anytime:** Re-plug `jvX Backend: MiniMax-H3-Image`, `jvX Backend: Qwen-Image-2.1`, `jvX Backend: Qwen-Image-Edit-2511`, `jvX Backend: FLUX 3 Image Klein`, `jvX Backend: Ideogram 4.6 dev`, or `jvX Backend: MOSS-Image` into the single `backend` input — the UI automatically detects the model and adapts steps, Draft defaults (`0.25` scale), CFG, resolution multiple (8/16/32), Megapixel presets (0.5–2MP vs. 1–16MP), and BBox guide mode.
+- **Switch models anytime:** Re-plug `jvX Backend: MiniMax-H3-Image`, `jvX Backend: Qwen-Image-2.1`, `jvX Backend: Qwen-Image-Edit-2511`, `jvX Backend: FLUX 3 Image Klein`, `jvX Backend: Ideogram 4.6 dev`, `jvX Backend: MOSS-Image`, or `jvX Backend: Krea 2` into the single `backend` input — the UI automatically detects the model and adapts steps, Draft defaults (`0.25` scale), CFG, resolution multiple (8/16/32), Megapixel presets (0.5–2MP vs. 1–16MP), and BBox guide mode.
 
 ---
 
@@ -28,7 +28,8 @@ Instead of wiring dozens of nodes and writing fragile long prompts for every mod
 [jvX Backend: Qwen-Image-Edit-2511] (model, clip, vae, multi_angle_lora?)       ──┼──▶ [ComfyUI-jvXimage-editor] ──▶ image
 [jvX Backend: FLUX 3 Image Klein]   (model, clip, vae, guidance?, outpaint_lora?)─┤      (Canvas / BBox / Angle (Beta) / Color / Compare)
 [jvX Backend: Ideogram 4.6 dev]     (model, clip, vae, mu/std/alpha, snapback?) ──┤
-[jvX Backend: MOSS-Image]           (model, clip, vae, edit_lora?, slg_t2i?)    ──┘
+[jvX Backend: MOSS-Image]           (model, clip, vae, edit_lora?, slg_t2i?)    ──┤
+[jvX Backend: Krea 2]               (model, clip, vae, style_ref_lora?, shift?) ──┘
 ```
 
 | Backend Node | ComfyUI Encoding Path | Recommended Defaults (Full / Draft) | Key Capabilities |
@@ -86,9 +87,9 @@ To erase existing text (on signs, whiteboards, packaging, etc.) and replace it w
 
 ## Quick Start
 
-1. Add one of the 6 Backend nodes from **`jvX / jvXimage-editor / Backends`** (e.g., `jvX Backend: MiniMax-H3-Image`, `jvX Backend: Qwen-Image-2.1`, `jvX Backend: Qwen-Image-Edit-2511`, `jvX Backend: FLUX 3 Image Klein`, `jvX Backend: Ideogram 4.6 dev`, or `jvX Backend: MOSS-Image`) and connect its `model`, `clip`, and `vae`.
+1. Add one of the 7 Backend nodes from **`jvX / jvXimage-editor / Backends`** (e.g., `jvX Backend: MiniMax-H3-Image`, `jvX Backend: Qwen-Image-2.1`, `jvX Backend: Qwen-Image-Edit-2511`, `jvX Backend: FLUX 3 Image Klein`, `jvX Backend: Ideogram 4.6 dev`, `jvX Backend: MOSS-Image`, or `jvX Backend: Krea 2`) and connect its `model`, `clip`, and `vae`.
 2. Add **`ComfyUI-jvXimage-editor`** from **`jvX / jvXimage-editor`** and connect the Backend node's `backend` output to the Editor's `backend` input.
-   - The topbar badge updates automatically (e.g., `● Qwen 2.1`, `● MiniMax H3`, `● FLUX 3 Klein`, `● Ideogram 4.6`, `● MOSS-Image`) and remembers your custom sampler settings per backend (loading recommended defaults for `steps`, `Draft scale/steps/CFG`, `CFG`, `multiple`, and `Guide Mode` on first switch, with `↺ Defaults` to reset), including through `Branch` / `Switch` / `Reroute` nodes.
+   - The topbar badge updates automatically (e.g., `● Qwen 2.1`, `● MiniMax H3`, `● FLUX 3 Klein`, `● Ideogram 4.6`, `● MOSS-Image`, `● Krea 2`) and remembers your custom sampler settings per backend (loading recommended defaults for `steps`, `Draft scale/steps/CFG`, `CFG`, `multiple`, and `Guide Mode` on first switch, with `↺ Defaults` to reset), including through `Branch` / `Switch` / `Reroute` nodes.
 3. Drop an image (or Camera RAW file) onto the canvas, draw a BBox / attach a reference / add Text, and click **⚡ Draft** or **▶ Run**.
 
 ---
@@ -98,7 +99,7 @@ To erase existing text (on signs, whiteboards, packaging, etc.) and replace it w
 ```text
 ComfyUI-jvXimage-editor/
 ├── __init__.py               # ComfyUI entry point & WEB_DIRECTORY
-├── nodes.py                  # jvX_Image_Editor Studio + 6 Backend connector nodes
+├── nodes.py                  # jvX_Image_Editor Studio + 7 Backend connector nodes
 ├── core/
 │   ├── utils.py              # Paths, RAW/PIL/Tensor helpers, snapping (up to 8192px), translation
 │   ├── canvas.py             # Layer compositor, OS font scanning/rendering, masks, BBox overlays
@@ -116,7 +117,8 @@ ComfyUI-jvXimage-editor/
 │   ├── qwen_edit_2511.py     # Qwen-Image-Edit-2511 adapter (TextEncodeQwenImageEditPlus + 360° Multi-Angle LoRA)
 │   ├── flux3_klein.py        # FLUX 3 Image Klein (5.6B) adapter (CLIPTextEncode + ReferenceLatent)
 │   ├── ideogram_46.py        # Ideogram 4.6 dev (9.3B) adapter (Ideogram4Scheduler + ReferenceLatent + Snapback)
-│   └── moss_image.py         # MOSS-Image (5B) unified T2I + auto Edit-LoRA adapter (TextEncodeMOSSImageEdit, 25st / CFG 2.5 / er_sde+simple)
+│   ├── moss_image.py         # MOSS-Image (5B) unified T2I + auto Edit-LoRA adapter (TextEncodeMOSSImageEdit, 25st / CFG 2.5 / er_sde+simple)
+│   └── krea2.py              # Krea 2 (Turbo / RAW) T2I + TextEncodeQwenImageEditPlus ref adapter (auto style/edit LoRA on ref, auto-OFF on T2I)
 └── web/
     └── jvx_image_editor.js   # Model-aware Studio UI (Nodes 2.0 & 1.0 compliant)
 ```

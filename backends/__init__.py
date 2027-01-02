@@ -5,6 +5,7 @@ from .minimax_h3 import MiniMaxH3ImageBackend
 from .flux3_klein import Flux3KleinBackend
 from .ideogram_46 import Ideogram46Backend
 from .moss_image import MossImageBackend
+from .krea2 import Krea2Backend
 
 __all__ = [
     'BackendCapabilities',
@@ -15,4 +16,5 @@ __all__ = [
     'Flux3KleinBackend',
     'Ideogram46Backend',
     'MossImageBackend',
+    'Krea2Backend',
 ]

@@ -1038,3 +1038,114 @@ def resolve_moss_edit_lora_model(model, lora_choice: str, strength_model: float)
     except Exception as e:
         print(f"[ComfyUI-jvXimage-editor] Failed to apply MOSS-Image-Edit LoRA '{target_lora}' ({e}); using base model.")
         return model, False, "OFF (load error)"
+KREA2_STYLE_LORA_AUTO_CHOICE = "auto (detect Krea 2 style/edit LoRA)"
+KREA2_STYLE_LORA_UPSTREAM_CHOICE = "upstream (already loaded in model)"
+KREA2_STYLE_LORA_NONE_CHOICE = "none (base model only)"
+
+_KREA2_STYLE_LORA_CACHE = {}
+
+
+def get_krea2_style_lora_choices() -> list:
+    choices = [
+        KREA2_STYLE_LORA_AUTO_CHOICE,
+        KREA2_STYLE_LORA_UPSTREAM_CHOICE,
+        KREA2_STYLE_LORA_NONE_CHOICE,
+    ]
+    if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
+        try:
+            choices.extend(list(folder_paths.get_filename_list("loras")))
+        except Exception:
+            pass
+    return choices
+
+
+def _auto_find_krea2_style_lora_name() -> str:
+    if folder_paths is None or not hasattr(folder_paths, "get_filename_list"):
+        return ""
+    try:
+        all_loras = list(folder_paths.get_filename_list("loras"))
+    except Exception:
+        return ""
+    candidates = []
+    for name in all_loras:
+        low = str(name).replace("\\", "/").lower()
+        has_krea2 = ("krea2" in low) or ("krea-2" in low) or ("krea_2" in low)
+        if not has_krea2:
+            continue
+        is_style_ref = ("style_reference" in low) or ("style-reference" in low) or ("styleref" in low)
+        is_id_edit = ("identity_edit" in low) or ("identity-edit" in low) or ("edit" in low)
+        is_style = ("style" in low) and ("ref" in low)
+        if not (is_style_ref or is_id_edit or is_style):
+            continue
+        score = (
+            3 if is_style_ref else (2 if is_id_edit else 1),
+            -len(low),
+        )
+        candidates.append((score, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def resolve_krea2_style_lora_model(model, lora_choice: str, strength_model: float):
+    """Return (work_model, lora_active: bool, label: str) for Krea 2 Style/Edit Reference LoRA.
+    Never mutates the original `model` (ComfyUI loads LoRA onto a cloned ModelPatcher)."""
+    choice = str(lora_choice or KREA2_STYLE_LORA_AUTO_CHOICE).strip()
+    strength = float(strength_model if strength_model is not None else 1.0)
+
+    if choice == KREA2_STYLE_LORA_NONE_CHOICE or abs(strength) < 1e-4 or model is None:
+        return model, False, "OFF (base model)"
+
+    if choice == KREA2_STYLE_LORA_UPSTREAM_CHOICE:
+        return model, True, "upstream"
+
+    target_lora = (
+        _auto_find_krea2_style_lora_name()
+        if choice in ("", KREA2_STYLE_LORA_AUTO_CHOICE)
+        else choice
+    )
+    if not target_lora:
+        print(
+            "[ComfyUI-jvXimage-editor] No matching Krea 2 style/edit reference LoRA found in models/loras; "
+            "running with base model."
+        )
+        return model, False, "OFF (not found)"
+
+    if folder_paths is None:
+        return model, False, "OFF (unavailable)"
+
+    try:
+        import comfy.sd as comfy_sd
+        import comfy.utils as comfy_utils
+    except Exception:
+        comfy_sd = getattr(comfy, "sd", None) if comfy is not None else None
+        comfy_utils = getattr(comfy, "utils", None) if comfy is not None else None
+
+    if comfy_sd is None or comfy_utils is None:
+        return model, False, "OFF (comfy.sd unavailable)"
+
+    lora_path = folder_paths.get_full_path("loras", target_lora)
+    if not lora_path or not os.path.isfile(lora_path):
+        print(f"[ComfyUI-jvXimage-editor] Krea 2 LoRA file not found ({target_lora}); using base model.")
+        return model, False, "OFF (missing)"
+
+    try:
+        try:
+            mtime = os.path.getmtime(lora_path)
+        except Exception:
+            mtime = 0.0
+        cache_key = (os.path.abspath(lora_path), mtime)
+        lora_sd = _KREA2_STYLE_LORA_CACHE.get(cache_key)
+        if lora_sd is None:
+            lora_sd = comfy_utils.load_torch_file(lora_path, safe_load=True)
+            if len(_KREA2_STYLE_LORA_CACHE) >= 4:
+                _KREA2_STYLE_LORA_CACHE.clear()
+            _KREA2_STYLE_LORA_CACHE[cache_key] = lora_sd
+        patched_model, _ = comfy_sd.load_lora_for_models(model, None, lora_sd, strength, 0.0)
+        short_lbl = f"{os.path.basename(target_lora)} ({strength:.2f})"
+        print(f"[ComfyUI-jvXimage-editor] Loaded Krea 2 Style/Edit LoRA (model-only): {short_lbl}")
+        return patched_model, True, short_lbl
+    except Exception as e:
+        print(f"[ComfyUI-jvXimage-editor] Failed to apply Krea 2 LoRA '{target_lora}' ({e}); using base model.")
+        return model, False, "OFF (load error)"
