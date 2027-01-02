@@ -852,6 +852,43 @@ function isInputConnected(node, inputName) {
     return Boolean(inp && inp.link != null);
 }
 
+function getInputLinkState(node, inputName) {
+    // Returns "none" | "active" | "bypassed" (detects muted mode=2 or bypassed mode=4 upstream nodes)
+    if (!node || !Array.isArray(node.inputs)) return "none";
+    const inp = node.inputs.find((i) => i && i.name === inputName);
+    if (!inp || inp.link == null) return "none";
+    if (!node.graph) return "active";
+    try {
+        const graph = node.graph;
+        const visited = new Set([node.id]);
+        let curLinkId = inp.link;
+        for (let depth = 0; depth < 16 && curLinkId != null; depth++) {
+            const lk = _getGraphLink(graph, curLinkId);
+            if (!lk) break;
+            const origin = _getGraphNodeById(graph, lk.origin_id);
+            if (!origin || visited.has(origin.id)) break;
+            visited.add(origin.id);
+            if (origin.mode === 2) return "bypassed";
+            if (origin.mode === 4) {
+                // Bypassed node passes through its matching input if connected; otherwise effectively disconnected
+                const upIn = Array.isArray(origin.inputs) ? origin.inputs.find((x) => x && x.link != null) : null;
+                if (!upIn) return "bypassed";
+                curLinkId = upIn.link;
+                continue;
+            }
+            const oType = _getNodeClassName(origin).toLowerCase();
+            if (oType === "reroute" || oType.includes("reroute")) {
+                const upIn = Array.isArray(origin.inputs) ? origin.inputs.find((x) => x && x.link != null) : null;
+                if (!upIn) return "bypassed";
+                curLinkId = upIn.link;
+                continue;
+            }
+            return "active";
+        }
+    } catch {}
+    return "active";
+}
+
 function isVlClipConnected(node) {
     if (isInputConnected(node, "vl_clip")) return true;
     try {
@@ -8024,7 +8061,8 @@ function attachImageEditorUI(node) {
         panePrompts.innerHTML = "";
 
         // Global Prompt
-        const promptInLinked = isInputConnected(node, "prompt_in");
+        const promptInState = getInputLinkState(node, "prompt_in");
+        const promptInLinked = promptInState === "active";
         const pSec = document.createElement("div");
         pSec.className = "jvx-ie-sec";
         const pTitle = document.createElement("div");
@@ -8038,6 +8076,13 @@ function attachImageEditorUI(node) {
             lBadge.textContent = "● prompt_in linked";
             pTitle.append(lBadge);
         } else {
+            if (promptInState === "bypassed") {
+                const bBadge = document.createElement("span");
+                bBadge.style.cssText = "font-size:9px;font-weight:700;color:#fbbf24;text-transform:none;margin-right:4px;";
+                bBadge.textContent = "○ prompt_in bypassed";
+                bBadge.title = "Upstream node connected to prompt_in is bypassed/muted — Global Prompt below is active (leave blank for strict BBox-only edits).";
+                pTitle.append(bBadge);
+            }
             const gTrBtn = document.createElement("button");
             gTrBtn.type = "button";
             gTrBtn.className = "jvx-ie-btn";
@@ -8346,7 +8391,7 @@ function attachImageEditorUI(node) {
             if (curPres === v) o.selected = true;
             pSel.append(o);
         }
-        pSel.title = "Aligns generated BBox edits to the original canvas and preserves unmasked pixels 100% to eliminate global pixel shift";
+        pSel.title = "Auto: strictly locks outside BBoxes 100% bit-exact (matching Always Lock Outside BBox) on BBox-only edits in both Per-BBox Crop and Single-Pass, and runs global alignment on full-frame edits. Always: locks outside BBoxes even when Global Prompt is filled.";
         pSel.addEventListener("change", () => {
             state.prompt.preserveUnmasked = pSel.value;
             persistState();
@@ -8876,20 +8921,8 @@ function attachImageEditorUI(node) {
             const isH3Fd = activeProf.id === "minimax_h3";
             const fdGrid = document.createElement("div");
             fdGrid.className = "jvx-ie-grid2";
-            const fdDenoiseEl = mkSNum(
-                fd,
-                "denoise",
-                isH3Fd ? "Denoise (H3: 1.00)" : "Denoise",
-                0.05,
-                0.10,
-                1.00,
-                null,
-                2,
-            );
-            if (isH3Fd) {
-                fdDenoiseEl.style.opacity = "0.55";
-                fdDenoiseEl.title = "MiniMax-H3-Image automatically uses 6-step PDD reference mode (denoise=1.00, zero latent, 1344px high-density crop) to avoid low-denoise PDD blur.";
-            }
+            const fdDenoiseEl = mkSNum(fd, "denoise", "Denoise", 0.05, 0.10, 1.00, null, 2);
+            fdDenoiseEl.title = "Masked img2img denoising strength (with latent noise_mask locking outside pixels). Lower values (0.20–0.40) strictly preserve original head angle and expression.";
             fdGrid.append(
                 mkSNum(fd, "steps", `Steps (0=Auto:${fdAutoSteps})`, 1, 0, 60, null, 0),
                 fdDenoiseEl,
@@ -8900,7 +8933,7 @@ function attachImageEditorUI(node) {
             if (isH3Fd) {
                 const h3FdNote = document.createElement("div");
                 h3FdNote.style.cssText = "font-size:9px;color:#7dd3fc;line-height:1.3;margin-top:-2px;";
-                h3FdNote.textContent = "ℹ H3 PDD mode: auto denoise 1.00 (zero latent) + 1344px high-density crop.";
+                h3FdNote.textContent = "ℹ Masked img2img (latent noise_mask + 1280px crop): lower Denoise locks head angle; BBox edits stay clipped inside BBox.";
                 fdSec.append(h3FdNote);
             }
 

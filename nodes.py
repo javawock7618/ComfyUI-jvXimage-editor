@@ -2,6 +2,7 @@ import json
 import random
 import time
 
+import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -821,6 +822,51 @@ class jvX_Image_Editor:
                         f"1-pass full-sheet Virtual Try-On for cross-panel outfit consistency."
                     )
 
+        preserve_mode = str(prompt_cfg.get("preserveUnmasked") or "auto").lower().strip()
+        if preserve_mode not in ("auto", "always", "off"):
+            preserve_mode = "auto"
+
+        def _encode_pil_to_matching_latent(src_pil_img, base_lat_dict, tw_l: int, th_l: int):
+            """Encode `src_pil_img` via `backend.vae` matching `base_lat_dict['samples']` shape/ndim
+            so attaching a latent `noise_mask` preserves original unmasked pixels instead of zeros."""
+            vae_obj = getattr(backend, "vae", None)
+            if vae_obj is None or not isinstance(base_lat_dict, dict) or "samples" not in base_lat_dict:
+                return None
+            ref_s = base_lat_dict["samples"]
+            if not isinstance(ref_s, torch.Tensor):
+                return None
+            try:
+                im_r = src_pil_img.convert("RGB")
+                if im_r.size != (int(tw_l), int(th_l)):
+                    im_r = im_r.resize((int(tw_l), int(th_l)), Image.Resampling.LANCZOS)
+                rgb_t = pil_to_tensor(im_r)[:, :, :, :3]
+                enc_s = vae_obj.encode(rgb_t)
+                if isinstance(enc_s, (tuple, list)):
+                    enc_s = enc_s[0]
+                if not isinstance(enc_s, torch.Tensor):
+                    return None
+                if ref_s.ndim == 5 and enc_s.ndim == 4:
+                    enc_s = enc_s.unsqueeze(2)
+                elif ref_s.ndim == 4 and enc_s.ndim == 5 and int(enc_s.shape[2]) == 1:
+                    enc_s = enc_s.squeeze(2)
+                if enc_s.ndim != ref_s.ndim or int(enc_s.shape[1]) != int(ref_s.shape[1]):
+                    return None
+                tgt_hw = (int(ref_s.shape[-2]), int(ref_s.shape[-1]))
+                if int(enc_s.shape[-2]) != tgt_hw[0] or int(enc_s.shape[-1]) != tgt_hw[1]:
+                    if enc_s.ndim == 4:
+                        enc_s = torch.nn.functional.interpolate(enc_s, size=tgt_hw, mode="bilinear", align_corners=False)
+                    elif enc_s.ndim == 5 and int(enc_s.shape[2]) == 1:
+                        enc_s = torch.nn.functional.interpolate(
+                            enc_s[:, :, 0], size=tgt_hw, mode="bilinear", align_corners=False
+                        ).unsqueeze(2)
+                    else:
+                        return None
+                enc_s = enc_s.to(device=ref_s.device, dtype=ref_s.dtype).contiguous()
+                return {**base_lat_dict, "samples": enc_s}
+            except Exception as _e_vl:
+                print(f"[ComfyUI-jvXimage-editor] Latent noise_mask VAE encode skipped: {_e_vl}")
+                return None
+
         raw_bbox_exec = str(prompt_cfg.get("bboxExecMode") or "auto").lower().strip()
         if raw_bbox_exec == "single":
             use_crop_edit_for_bboxes = False
@@ -1247,7 +1293,9 @@ class jvX_Image_Editor:
                 })
             if clusters:
                 base_global_text = effective_global_prompt
-                has_global_pass = bool(base_global_text)
+                # Always Lock Outside BBox strictly prevents full-frame Stage 1 Global Edit from redrawing outside BBoxes
+                has_global_pass = bool(base_global_text) and (preserve_mode != "always")
+                strict_crop_lock = (preserve_mode == "always") or (preserve_mode == "auto" and (not has_global_pass))
                 total_stages = (1 if has_global_pass else 0) + len(clusters)
                 stage_log = []
                 g_prompt_en = ""
@@ -1447,21 +1495,76 @@ class jvX_Image_Editor:
                             enc_resolution=c_enc_res,
                             image_list=c_imgs,
                         )
-                        _, g_pil, _, _ = backend.sample_and_decode(
-                            positive=c_pos,
-                            negative=c_neg,
-                            latent=c_lat,
-                            target_w=work_cw,
-                            target_h=work_ch,
-                            enc_resolution=c_enc_res,
-                            seed=used_seed + seed_off,
-                            steps=steps,
-                            cfg=cfg,
-                            sampler_name=sampler_name,
-                            scheduler=scheduler,
-                            denoise=1.0,
-                            preview_mode=preview_mode_str,
-                        )
+                        crop_nm_attached = False
+                        if (
+                            getattr(backend, "use_latent_noise_mask", False)
+                            and strict_crop_lock
+                            and (not is_remove_cl)
+                        ):
+                            c_lat_enc = _encode_pil_to_matching_latent(c_pil, c_lat, work_cw, work_ch)
+                            if c_lat_enc is not None:
+                                crop_core_m = np.zeros((crop_h, crop_w), dtype=np.float32)
+                                for _it_m in cl["items"]:
+                                    _bb_m = _it_m["bb"]
+                                    _mx1 = max(0, min(crop_w, int(round(float(_bb_m.get("x", 0.0)) * out_w)) - cx1))
+                                    _my1 = max(0, min(crop_h, int(round(float(_bb_m.get("y", 0.0)) * out_h)) - cy1))
+                                    _mx2 = max(0, min(crop_w, int(round((float(_bb_m.get("x", 0.0)) + float(_bb_m.get("w", 0.0))) * out_w)) - cx1))
+                                    _my2 = max(0, min(crop_h, int(round((float(_bb_m.get("y", 0.0)) + float(_bb_m.get("h", 0.0))) * out_h)) - cy1))
+                                    if _mx2 > _mx1 and _my2 > _my1:
+                                        crop_core_m[_my1:_my2, _mx1:_mx2] = 1.0
+                                k_nm = max(5, (min(10, int(feather_px or 8)) * 2) | 1)
+                                crop_soft_m = np.clip(
+                                    np.maximum(cv2.GaussianBlur(crop_core_m, (k_nm, k_nm), 0, borderType=cv2.BORDER_CONSTANT), crop_core_m),
+                                    0.0,
+                                    1.0,
+                                )
+                                pl_m, pt_m, sw_m, sh_m = [int(v) for v in pad_box_ed]
+                                work_nm = np.zeros((work_ch, work_cw), dtype=np.float32)
+                                if sw_m > 0 and sh_m > 0:
+                                    rm_m = cv2.resize(crop_soft_m, (sw_m, sh_m), interpolation=cv2.INTER_LINEAR)
+                                    work_nm[pt_m : pt_m + sh_m, pl_m : pl_m + sw_m] = np.clip(rm_m, 0.0, 1.0)
+                                c_lat_masked = backend.maybe_attach_noise_mask(c_lat_enc, work_nm, work_cw, work_ch)
+                                if isinstance(c_lat_masked, dict) and "noise_mask" in c_lat_masked:
+                                    c_lat = c_lat_masked
+                                    crop_nm_attached = True
+                        try:
+                            _, g_pil, _, _ = backend.sample_and_decode(
+                                positive=c_pos,
+                                negative=c_neg,
+                                latent=c_lat,
+                                target_w=work_cw,
+                                target_h=work_ch,
+                                enc_resolution=c_enc_res,
+                                seed=used_seed + seed_off,
+                                steps=steps,
+                                cfg=cfg,
+                                sampler_name=sampler_name,
+                                scheduler=scheduler,
+                                denoise=1.0,
+                                preview_mode=preview_mode_str,
+                            )
+                        except Exception as _e_cnm:
+                            if crop_nm_attached:
+                                print(f"[ComfyUI-jvXimage-editor] Crop latent noise_mask fallback ({_e_cnm}); retrying unmasked.")
+                                c_lat_retry = {k: v for k, v in c_lat.items() if k != "noise_mask"}
+                                _, g_pil, _, _ = backend.sample_and_decode(
+                                    positive=c_pos,
+                                    negative=c_neg,
+                                    latent=c_lat_retry,
+                                    target_w=work_cw,
+                                    target_h=work_ch,
+                                    enc_resolution=c_enc_res,
+                                    seed=used_seed + seed_off,
+                                    steps=steps,
+                                    cfg=cfg,
+                                    sampler_name=sampler_name,
+                                    scheduler=scheduler,
+                                    denoise=1.0,
+                                    force_zero_latent=True,
+                                    preview_mode=preview_mode_str,
+                                )
+                            else:
+                                raise
                         g_u8 = unpad_isotropic_crop_to_u8(g_pil, pad_box_ed, crop_w, crop_h, work_cw, work_ch)
                         return g_u8, c_prompt, len(c_extras)
 
@@ -1524,7 +1627,8 @@ class jvX_Image_Editor:
                         cy2=cy2,
                         feather_px=feather_px,
                         prev_fg_core_mask=prev_core_mask,
-                        restrict_halo_to_band=True,
+                        restrict_halo_to_band=(preserve_mode != "off"),
+                        strict_outside_lock=strict_crop_lock,
                     )
 
                 after_pil = Image.fromarray(working_rgb, mode="RGB")
@@ -2009,8 +2113,16 @@ class jvX_Image_Editor:
                     global_prompt_text=eff_global_text,
                 )
 
-            if (not is_t2i) and (sketch_mode != "full_sketch") and has_mask and (not eff_global_text):
-                latent = backend.maybe_attach_noise_mask(latent, mask_np, target_w, target_h)
+            if (
+                (not is_t2i)
+                and (sketch_mode != "full_sketch")
+                and has_mask
+                and (preserve_mode == "always" or (not eff_global_text))
+                and getattr(backend, "use_latent_noise_mask", False)
+            ):
+                sp_lat_enc = _encode_pil_to_matching_latent(composite_pil, latent, target_w, target_h)
+                if sp_lat_enc is not None:
+                    latent = backend.maybe_attach_noise_mask(sp_lat_enc, mask_np, target_w, target_h)
 
             _prev_skip_sb_cs = getattr(backend, "_skip_snapback", False)
             if char_sheet_active and hasattr(backend, "_skip_snapback"):
@@ -2035,7 +2147,6 @@ class jvX_Image_Editor:
                 if char_sheet_active and hasattr(backend, "_skip_snapback"):
                     backend._skip_snapback = _prev_skip_sb_cs
 
-            preserve_mode = str(prompt_cfg.get("preserveUnmasked") or "auto").lower().strip()
             has_global_prompt = bool(effective_global_prompt)
             mask_cov = float((mask_np > 0.05).mean()) if has_mask else 0.0
             is_partial_mask = has_mask and (mask_cov < 0.92)
@@ -2161,6 +2272,8 @@ class jvX_Image_Editor:
                 cx2=t_cx2,
                 cy2=t_cy2,
                 feather_px=feather_px,
+                restrict_halo_to_band=(preserve_mode != "off"),
+                strict_outside_lock=(preserve_mode in ("auto", "always")),
             )
             after_pil = Image.fromarray(stitched_s2, mode="RGB")
             final_decoded = pil_to_tensor(after_pil)
@@ -2170,6 +2283,29 @@ class jvX_Image_Editor:
         global_text_for_fd = effective_global_prompt
 
         if (not ma_active) and (not char_sheet_4shot_active):
+            fd_allowed_mask_np = None
+            # On localized Editor BBox edits (no full-frame Global Edit / T2I / single-subject full-frame Try-On),
+            # restrict Face Detailer strictly to the user's active non-remove BBoxes so nothing outside
+            # the drawn BBox(es) can ever be detected or redrawn!
+            if (
+                (not is_t2i)
+                and has_visible_bbox_prompt
+                and (preserve_mode == "always" or (not has_global_edit_prompt))
+                and (preserve_mode == "always" or (not is_single_main_tryon))
+                and after_pil is not None
+            ):
+                fd_aw, fd_ah = after_pil.size
+                non_rem_bbs = [
+                    bb for bb in (bboxes or [])
+                    if bb.get("visible", True)
+                    and str(bb.get("action") or "edit").strip().lower() not in ("remove", "delete", "del")
+                ]
+                if non_rem_bbs:
+                    fd_allowed_mask_np, _ = build_region_mask(fd_aw, fd_ah, non_rem_bbs, [], feather_px=4)
+                else:
+                    # Pure Remove-only BBox edit: do not touch unrelated faces elsewhere on the canvas
+                    fd_allowed_mask_np = np.zeros((fd_ah, fd_aw), dtype=np.float32)
+
             after_pil, fd_log = run_face_detailer(
                 pil_img=after_pil,
                 backend=backend,
@@ -2184,6 +2320,7 @@ class jvX_Image_Editor:
                 scheduler=scheduler,
                 preview_mode=preview_mode_str,
                 global_prompt_text=global_text_for_fd,
+                allowed_mask_np=fd_allowed_mask_np,
                 unique_id=unique_id,
                 is_draft=is_draft,
             )

@@ -2776,6 +2776,7 @@ def stitch_cluster_crop_onto_canvas(
     feather_px: int = 8,
     prev_fg_core_mask: np.ndarray = None,
     restrict_halo_to_band: bool = False,
+    strict_outside_lock: bool = False,
 ):
     """Zero-Hole Boundary-Locked Stitcher (v1.1.22 Sharpness-Preserving Single-Pass Edition):
     1) Estimates rigid + clamped-scale ECC matrix AND Dirichlet Harmonic Optical Flow field,
@@ -3072,9 +3073,46 @@ def stitch_cluster_crop_onto_canvas(
     alpha_lo = alpha_lo * envelope
     alpha_hi = np.clip(alpha, 0.0, 1.0)
 
+    if strict_outside_lock:
+        # Strict outside-BBox lock (matching `align_and_preserve_unmasked_edit` / Always Lock Outside BBox):
+        # clamp BOTH high-frequency and low-frequency alpha tightly to the drawn BBox + minimal feather
+        # so zero pixels outside the BBox border suffer 48px low-frequency halo bleed or protrusion spill!
+        tight_feath = max(2, min(int(eff_feath), 8))
+        tight_dil = max(1, min(3, tight_feath // 2))
+        k_td = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tight_dil * 2 + 1, tight_dil * 2 + 1))
+        tight_base = cv2.dilate(core, k_td, iterations=1)
+        k_tb = max(5, (tight_feath * 2) | 1)
+        if k_tb % 2 == 0:
+            k_tb += 1
+        tight_clip = cv2.GaussianBlur(tight_base, (k_tb, k_tb), 0, borderType=cv2.BORDER_CONSTANT)
+        tight_clip = np.maximum(tight_clip, core) * envelope
+        tight_clip = np.where(tight_clip < 0.004, 0.0, np.clip(tight_clip, 0.0, 1.0))
+        alpha_hi = np.minimum(alpha_hi, tight_clip)
+        alpha_lo = np.minimum(alpha_lo, tight_clip)
+    elif restrict_halo_to_band:
+        # Bound low-frequency halo to a clean perimeter band around `core` so it never leaks across the crop
+        band_px = max(8, min(20, int(eff_feath) * 2))
+        k_band = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_px * 2 + 1, band_px * 2 + 1))
+        band_dil = cv2.dilate(core, k_band, iterations=1)
+        k_bb = max(7, (min(12, eff_feath) * 2) | 1)
+        if k_bb % 2 == 0:
+            k_bb += 1
+        band_clip = cv2.GaussianBlur(band_dil, (k_bb, k_bb), 0, borderType=cv2.BORDER_CONSTANT)
+        band_clip = np.maximum(band_clip, core) * envelope
+        band_clip = np.where(band_clip < 0.004, 0.0, np.clip(band_clip, 0.0, 1.0))
+        alpha_lo = np.minimum(alpha_lo, band_clip)
+
+    alpha_hi = np.where(alpha_hi < 0.004, 0.0, alpha_hi)
+    alpha_lo = np.where(alpha_lo < 0.004, 0.0, alpha_lo)
+
     blended_lo = gen_lo * alpha_lo[:, :, None] + orig_lo * (1.0 - alpha_lo[:, :, None])
     blended_hi = gen_hi * alpha_hi[:, :, None] + orig_hi * (1.0 - alpha_hi[:, :, None])
     blended = np.clip(blended_lo + blended_hi, 0.0, 255.0).astype(np.uint8)
+    # Guarantee 100% bit-exact original pixels wherever both alpha_hi and alpha_lo are zero
+    exact_orig = (alpha_hi <= 0.0) & (alpha_lo <= 0.0)
+    if np.any(exact_orig):
+        orig_u8 = working_rgb_u8[cy1:cy2, cx1:cx2]
+        blended[exact_orig] = orig_u8[exact_orig]
 
     out = working_rgb_u8.copy()
     out[cy1:cy2, cx1:cx2] = blended
